@@ -1,13 +1,13 @@
-# Nori AI 공통 연동 1.0.6
+# Nori AI 공통 연동 1.0.7
 
 연결 작업은 아래 네 가지입니다. Spring MVC·Spring Security를 사용하는 **Spring Boot 4.0·Java 21** 앱이 대상입니다. MES·HRM은 Boot 4.0으로 올린 뒤 연결해야 합니다. 두 중립 예제는 헤더·쿠키 전달 계약을 확인하며 MES·HRM의 실제 인증·적용을 증명하지 않습니다.
 
 ## 1. backend: 의존·설정·사용자 해석·업무 처리기
 
-발행 좌표는 `com.nori.ai:ai-integration-spring-boot-starter:1.0.6`입니다.
+개선판의 로컬 준비 좌표는 `com.nori.ai:ai-integration-spring-boot-starter:1.0.7`입니다. 원격 registry 발행 여부와 버전 미사용 여부는 별도로 확인해야 합니다.
 
 ```kotlin
-implementation("com.nori.ai:ai-integration-spring-boot-starter:1.0.6")
+implementation("com.nori.ai:ai-integration-spring-boot-starter:1.0.7")
 ```
 
 GitLab Maven 프로젝트 번호는 **51**입니다. 기존 Nori 공통 settings 규칙을 쓰는 시스템은 `gradle.properties`의 `gitlabPackageProjectIds` 목록에 51을 추가합니다. settings나 leaf 모듈에 저장소를 추가하지 않습니다. 저장소는 `GITLAB_BASE_URL`(TC CI: `https://gitlab.noricloud.org`) 아래 `/api/v4/projects/51/packages/maven`입니다. CI는 `CI_JOB_TOKEN`을 `Job-Token` 헤더로 사용합니다. 로컬은 CI_JOB_TOKEN이 없을 때 `gitlabToken` 또는 `GITLAB_TOKEN`을 `Private-Token` 헤더로 전달하고 값을 파일에 저장하지 않습니다. 로컬 TC 소비 검증은 `-PuseLocalMaven`입니다. 프로젝트 51의 패키지 발행과 소비 CI job token 수신 허용 설정은 설치 담당자의 별도 작업입니다.
@@ -30,6 +30,15 @@ GitLab Maven 프로젝트 번호는 **51**입니다. 기존 Nori 공통 settings
 | permission-codes | 활성 시 필수. 중복 없는 1~256개, 각 `[A-Z0-9_]{1,64}` |
 | review-permission | 활성 시 필수. permission-codes에 포함하고 Gateway reviewPermission과 같음 |
 | tools | 기본 `[]`. 항목은 `id`·`required-permissions`만 허용. id는 `[A-Za-z0-9_.-]{1,128}`, 유일해야 함. required-permissions는 중복 없이 permission-codes에 포함된 코드 배열(빈 배열 허용) |
+| sse | 정본 파생 `maxConnections`·`bufferBytesPerConnection`·`lifetime`. 양의 값이며 일반 API 풀과 분리 |
+| rpc | 정본 파생 `maxConnections`·`bufferBytesPerConnection`. 별도 대기열 없이 수용 정원을 초과하면 기존 503 |
+| tool | 정본 파생 `maxConcurrent`·`maxQueued`·`queueWaitLimit`. 실행은 양수, 대기는 0 이상, 대기 상한은 양의 기간 |
+| database | 정본 파생 `maximumPoolSize`·`minimumIdle`. 실제 단일 DataSource의 값과 일치해야 업무 준비 가능 |
+| runtime | 정본 파생 `configRevision`·`normalizedSha256`·`relayPayloadSha256`·`peakEvidenceSha256`·`activationRequiresFreshRuntimeVerification` 및 제한 revision의 `limit` 출처 |
+
+운영 용량은 Gateway 정본에서 생성한 `relay.yaml`을 기존 앱 설정과 함께 import합니다. 숫자를 각 시스템에 다시 입력하지 않습니다. `AiRuntimeResources`는 실제 적용 payload 지문과 DB 예산을 검증하고 `ready`·`draining`·실제 drain 상태를 제공합니다. 전체 revision의 출처만 바뀐 파일은 `reloadMetadata(Path)`로 읽어 같은 payload임을 대조한 뒤 풀을 재생성하지 않고 적용 정보를 갱신합니다. 파일 감지·TC 준비/보호 info·실제 배포 ACK는 소비 앱과 배포 경로가 연결합니다. 누락·불일치 상태에서는 중계와 업무 처리를 열지 않습니다.
+
+SSE는 읽기와 인증 재확인 작업이 실제 끝나고 출력 연결이 닫혀야 자리를 반환합니다. 신규 차단 뒤 업무 queue/handler·HTTP 연결이 모두 drain되어야 풀을 닫습니다. 처리기가 취소를 무시하면 실제 종료까지 점유를 보존하며 늦은 응답을 버립니다. 소켓 종료는 원격 handler 종료 증거가 아닙니다. 서버가 관측한 대기 중 interrupt/만료는 handler를 시작하지 않으며 Gateway가 전송한 deadline과 기존 위임 만료를 연장하지 않습니다.
 
 네 자격 파일의 대응은 다음과 같습니다. 파일 본문·키·자격은 소스·문서·로그에 넣지 않습니다.
 
@@ -81,6 +90,8 @@ AiToolRegistration recordRead() {
 .\gradlew.bat :examples:cookie-app:dependencyInsight --dependency com.nori.ai:ai-integration-spring-boot-starter --configuration runtimeClasspath :examples:header-app:dependencyInsight --dependency com.nori.ai:ai-integration-spring-boot-starter --configuration runtimeClasspath --no-daemon
 ```
 
+예제의 자원 값과 출처 지문은 로컬 계약 시험 fixture이며 운영 peak/DB 예산의 승인 근거가 아닙니다. 예제 handler는 DB를 사용하지 않음을 앱이 명시하고, 실제 TC는 DataSource의 적용 예산 검증을 사용합니다.
+
 Java 소비 시험은 실행 때 가짜 자격을 만들고 로컬 HTTP Gateway 대역의 서비스 Bearer·ES256 검증 및 내부 처리기 호출을 확인한 뒤 자원·자격을 정리합니다. 운영 자격은 사용하지 않습니다.
 
 ## 2. front: 스크립트와 태그 하나
@@ -125,7 +136,7 @@ npm run test:e2e -- tests/e2e/widget-consumers.spec.ts
 
 브라우저 시험은 두 bootJar를 직접 띄우고 임시 포트·가짜 자격·로컬 Gateway 대역·header 앞단을 소유합니다. COOKIE 호스트는 React 19.2.8·초록 전역 CSS, HEADER 호스트는 React/React DOM 18.3.1·빨강 전역 CSS이며 ref 연결과 위젯 Shadow DOM 격리를 확인합니다. 끝나면 브라우저·앱·대역·임시 자격을 정리합니다. 수동 실행 시 `EXAMPLE_GATEWAY_URL`(로컬 대역), 네 `EXAMPLE_*_FILE`과 `EXAMPLE_LOGIN_PASSWORD` 또는 `EXAMPLE_LOGIN_TOKEN`을 외부 환경으로 공급합니다. cookie 앱은 기본 18081, header backend는 18082입니다. header 앞단은 `EXAMPLE_BACKEND_URL=http://127.0.0.1:18082`, `EXAMPLE_FRONT_PORT=18083`, 같은 `EXAMPLE_LOGIN_TOKEN`을 공급하고 `node examples/header-app/proxy.mjs`로 실행합니다. 자격 값을 소스·명령 인자에 넣지 않습니다.
 
-네 파일 환경변수는 `EXAMPLE_SERVICE_TOKEN_FILE`, `EXAMPLE_ACTOR_JWK_FILE`, `EXAMPLE_GATEWAY_TOKEN_FILE`, `EXAMPLE_DELEGATION_KEY_FILE`입니다. 환경 입력을 준비한 뒤 저장소 루트에서 `java -jar examples/cookie-app/build/libs/cookie-app-1.0.6.jar` 또는 `java -jar examples/header-app/build/libs/header-app-1.0.6.jar`를 실행합니다. cookie 화면의 "쿠키 로그인"은 사용자 `reader_1`과 외부 공급 비밀번호를 사용하며, header 화면의 "예제 로그인 토큰"에는 외부 공급 테스트 토큰을 입력합니다. 수동 실행한 앱·앞단·대역도 확인 후 종료합니다.
+네 파일 환경변수는 `EXAMPLE_SERVICE_TOKEN_FILE`, `EXAMPLE_ACTOR_JWK_FILE`, `EXAMPLE_GATEWAY_TOKEN_FILE`, `EXAMPLE_DELEGATION_KEY_FILE`입니다. 환경 입력을 준비한 뒤 저장소 루트에서 `java -jar examples/cookie-app/build/libs/cookie-app-1.0.7.jar` 또는 `java -jar examples/header-app/build/libs/header-app-1.0.7.jar`를 실행합니다. cookie 화면의 "쿠키 로그인"은 사용자 `reader_1`과 외부 공급 비밀번호를 사용하며, header 화면의 "예제 로그인 토큰"에는 외부 공급 테스트 토큰을 입력합니다. 수동 실행한 앱·앞단·대역도 확인 후 종료합니다.
 
 ## 3. Gateway: 시스템 항목과 자격 배치
 

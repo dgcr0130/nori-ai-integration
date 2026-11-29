@@ -42,10 +42,13 @@ public class AiIntegrationAutoConfiguration {
                     new NoUnboundElementsBindHandler(BindHandler.DEFAULT)).get();
         } catch (BindException exception) {
             // Binder 원문에는 입력값이 들어갈 수 있어 속성 경로와 오류 종류만 남긴다.
-            throw new IllegalStateException("AI 연동 설정 바인딩 오류: " + exception.getName()
+            String unbound=exception.getCause() instanceof org.springframework.boot.context.properties.bind.UnboundConfigurationPropertiesException values
+                    ? values.getUnboundProperties().stream().map(value->value.getName().toString()).sorted().toList().toString() : "";
+            throw new IllegalStateException("AI 연동 설정 바인딩 오류: " + exception.getName()+unbound
                     + " (" + exception.getCause().getClass().getSimpleName() + ")");
         }
         properties.validate();
+        AiRuntimeResources.validate(properties);
         return properties;
     }
 

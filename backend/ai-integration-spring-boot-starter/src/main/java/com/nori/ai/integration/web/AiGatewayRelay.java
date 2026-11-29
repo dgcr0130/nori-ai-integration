@@ -1,6 +1,7 @@
 package com.nori.ai.integration.web;
 
 import com.nori.ai.integration.config.AiIntegrationProperties;
+import com.nori.ai.integration.config.AiRuntimeResources;
 import com.nori.ai.integration.observability.AiRequestLog;
 import com.nori.ai.integration.security.AiIdentityService.Failure;
 import jakarta.servlet.http.HttpServletRequest;
@@ -31,35 +32,51 @@ import tools.jackson.databind.json.JsonMapper;
 
 public final class AiGatewayRelay implements AutoCloseable {
     private static final int CONNECT_SECONDS = 2;
-    private static final int RESPONSE_SECONDS = 180;
     private static final Set<String> REQUEST_HEADERS = Set.of("Content-Type", "Accept", "Idempotency-Key", "Last-Event-ID");
     private static final Set<String> RESPONSE_HEADERS = Set.of("content-type", "retry-after", "x-request-id",
             "x-gateway-request-id", "x-job-id", "content-disposition", "content-language", "content-encoding", "x-accel-buffering");
     private final AiIntegrationProperties properties;
     private final String serviceToken;
     private final CloseableHttpClient client;
+    private final CloseableHttpClient sseClient;
+    private final AiRuntimeResources resources;
+    private final org.apache.hc.client5.http.impl.io.PoolingHttpClientConnectionManager rpcManager;
+    private final org.apache.hc.client5.http.impl.io.PoolingHttpClientConnectionManager sseManager;
+    private final java.util.concurrent.Semaphore rpcAdmissions;
     private final JsonMapper json = JsonMapper.builder().build();
     private final ScheduledThreadPoolExecutor deadlines;
 
-    public AiGatewayRelay(AiIntegrationProperties properties) {
-        this(properties, new ScheduledThreadPoolExecutor(1,
-                Thread.ofPlatform().daemon().name("nori-ai-http-deadline-", 0).factory()));
+    public AiGatewayRelay(AiIntegrationProperties properties) { this(properties,new AiRuntimeResources(properties)); }
+    public AiGatewayRelay(AiIntegrationProperties properties,AiRuntimeResources resources) {
+        this(properties,resources,new ScheduledThreadPoolExecutor(1,Thread.ofPlatform().daemon().name("nori-ai-http-deadline-",0).factory()));
     }
-
-    public AiGatewayRelay(AiIntegrationProperties properties, ScheduledThreadPoolExecutor deadlines) {
-        this.properties = properties;
-        this.deadlines = deadlines;
+    public AiGatewayRelay(AiIntegrationProperties properties,ScheduledThreadPoolExecutor deadlines) {
+        this(properties,new AiRuntimeResources(properties),deadlines);
+    }
+    private AiGatewayRelay(AiIntegrationProperties properties,AiRuntimeResources resources,ScheduledThreadPoolExecutor deadlines) {
+        this.properties=properties;this.resources=resources;this.deadlines=deadlines;
         deadlines.setRemoveOnCancelPolicy(true);
-        try { serviceToken = Files.readString(properties.serviceTokenFile()).strip(); }
-        catch (IOException failure) { throw new IllegalStateException("AI 서비스 자격을 읽을 수 없습니다."); }
-        var manager = PoolingHttpClientConnectionManagerBuilder.create().setMaxConnTotal(64).setMaxConnPerRoute(64)
+        try {serviceToken=Files.readString(properties.serviceTokenFile()).strip();}
+        catch(IOException failure){throw new IllegalStateException("AI 서비스 자격을 읽을 수 없습니다.");}
+        rpcManager=manager(properties.rpc().maxConnections());sseManager=manager(properties.sse().maxConnections());
+        client=client(rpcManager);sseClient=client(sseManager);
+        rpcAdmissions=new java.util.concurrent.Semaphore(properties.rpc().maxConnections(),true);
+        resources.registerDrain(this::drained,()->{});
+    }
+    private org.apache.hc.client5.http.impl.io.PoolingHttpClientConnectionManager manager(int maximum) {
+        return PoolingHttpClientConnectionManagerBuilder.create().setMaxConnTotal(maximum).setMaxConnPerRoute(maximum)
                 .setDefaultConnectionConfig(ConnectionConfig.custom().setConnectTimeout(Timeout.ofSeconds(CONNECT_SECONDS))
-                        .setSocketTimeout(Timeout.ofSeconds(RESPONSE_SECONDS)).build()).build();
-        client = HttpClients.custom().setConnectionManager(manager).disableAutomaticRetries().disableRedirectHandling()
+                .setSocketTimeout(Timeout.ofMilliseconds(properties.sse().lifetime().toMillis())).build()).build();
+    }
+    private CloseableHttpClient client(org.apache.hc.client5.http.impl.io.PoolingHttpClientConnectionManager manager) {
+        return HttpClients.custom().setConnectionManager(manager).disableAutomaticRetries().disableRedirectHandling()
                 .disableCookieManagement().disableContentCompression()
                 .setDefaultRequestConfig(RequestConfig.custom().setConnectionRequestTimeout(Timeout.ofSeconds(CONNECT_SECONDS))
-                        .setResponseTimeout(Timeout.ofSeconds(RESPONSE_SECONDS)).build()).build();
+                .setResponseTimeout(Timeout.ofMilliseconds(properties.sse().lifetime().toMillis())).build()).build();
     }
+    public AiRuntimeResources resources(){return resources;}
+    public java.util.Map<String,Object> applied(){return java.util.Map.of("runtime",resources.applied(),"rpcQueueCapacity",0,"rpcActive",properties.rpc().maxConnections()-rpcAdmissions.availablePermits(),"rpcLeased",rpcManager.getTotalStats().getLeased(),"rpcPending",rpcManager.getTotalStats().getPending(),"sseLeased",sseManager.getTotalStats().getLeased(),"ssePending",sseManager.getTotalStats().getPending());}
+    public boolean drained(){return rpcAdmissions.availablePermits()==properties.rpc().maxConnections() && rpcManager.getTotalStats().getLeased()==0 && rpcManager.getTotalStats().getPending()==0 && sseManager.getTotalStats().getLeased()==0 && sseManager.getTotalStats().getPending()==0;}
 
     public HttpUriRequestBase prepare(HttpServletRequest browser, String path, byte[] body, String assertion) {
         String query = browser.getQueryString();
@@ -85,7 +102,13 @@ public final class AiGatewayRelay implements AutoCloseable {
     }
 
     public ClassicHttpResponse open(HttpUriRequestBase request) throws IOException {
+        if(!resources.ready())throw new IOException("AI 중계 준비가 완료되지 않았습니다.");
         return client.executeOpen(null, request, null);
+    }
+
+    public ClassicHttpResponse openSse(HttpUriRequestBase request) throws IOException {
+        if(!resources.ready())throw new IOException("AI 중계 준비가 완료되지 않았습니다.");
+        return sseClient.executeOpen(null,request,null);
     }
 
     public void copyHeaders(ClassicHttpResponse upstream, HttpServletResponse browser, AiRequestLog log) {
@@ -105,28 +128,28 @@ public final class AiGatewayRelay implements AutoCloseable {
         browser.setHeader("X-Request-Id", log.requestId());
     }
 
-    public void ordinary(HttpUriRequestBase request, HttpServletResponse browser, AiRequestLog log) throws IOException {
-        var expired = new AtomicBoolean();
-        var deadline = deadlines.schedule(() -> { expired.set(true); request.cancel(); }, RESPONSE_SECONDS, TimeUnit.SECONDS);
-        final byte[] body;
-        try (var upstream = open(request)) {
-            body = upstream.getEntity() == null ? new byte[0] : upstream.getEntity().getContent().readAllBytes();
-            if (expired.get()) throw new SocketTimeoutException();
-            copyHeaders(upstream, browser, log);
-            record(upstream.getCode(), body, log);
-        } catch (SocketTimeoutException failure) {
-            log.error(browser, new Failure(504, "GATEWAY_TIMEOUT", "connect"));
-            return;
-        } catch (IOException failure) {
-            log.error(browser, expired.get() ? new Failure(504, "GATEWAY_TIMEOUT", "connect")
-                    : new Failure(503, "GATEWAY_UNAVAILABLE", "connect"));
-            return;
-        } finally { deadline.cancel(false); request.cancel(); }
-        try { browser.getOutputStream().write(body); }
-        catch (IOException disconnected) {
-            log.record("relay", browser.getStatus(), null, null, null);
-            throw disconnected;
-        }
+    public void ordinary(HttpUriRequestBase request,HttpServletResponse browser,AiRequestLog log) throws IOException {
+        boolean admitted;
+        synchronized(resources){admitted=resources.ready()&&rpcAdmissions.tryAcquire();}
+        if(!admitted){log.error(browser,new Failure(503,"GATEWAY_UNAVAILABLE","connect"));request.cancel();return;}
+        var expired=new AtomicBoolean();
+        var deadline=deadlines.schedule(()->{expired.set(true);request.cancel();},properties.sse().lifetime().toNanos(),TimeUnit.NANOSECONDS);
+        try(var upstream=open(request)) {
+            if(expired.get())throw new SocketTimeoutException();
+            copyHeaders(upstream,browser,log);
+            var captured=new java.io.ByteArrayOutputStream();
+            if(upstream.getEntity()!=null) {
+                var input=upstream.getEntity().getContent();byte[] buffer=new byte[Math.max(1,properties.rpc().bufferBytesPerConnection()/2)];int count;
+                while((count=input.read(buffer))!=-1){
+                    if(expired.get())throw new SocketTimeoutException();
+                    if(captured.size()+count<=properties.rpc().bufferBytesPerConnection()-buffer.length)captured.write(buffer,0,count);
+                    browser.getOutputStream().write(buffer,0,count);
+                }
+            }
+            record(upstream.getCode(),captured.toByteArray(),log);
+        } catch(SocketTimeoutException failure){if(!browser.isCommitted())log.error(browser,new Failure(504,"GATEWAY_TIMEOUT","connect"));}
+        catch(IOException failure){if(!browser.isCommitted())log.error(browser,expired.get()?new Failure(504,"GATEWAY_TIMEOUT","connect"):new Failure(503,"GATEWAY_UNAVAILABLE","connect"));else throw failure;}
+        finally{deadline.cancel(false);request.cancel();rpcAdmissions.release();}
     }
 
     public void record(int status, byte[] body, AiRequestLog log) {
@@ -149,8 +172,12 @@ public final class AiGatewayRelay implements AutoCloseable {
     }
 
     @Override public void close() throws IOException {
+        resources.beginDrain();
+        if(!resources.drained())throw new IOException("AI HTTP 연결이 실제로 drain되지 않았습니다.");
         deadlines.shutdownNow();
+        resources.beginDrain();
         client.close();
+        sseClient.close();
         try {
             if (!deadlines.awaitTermination(5, TimeUnit.SECONDS)) throw new IOException("AI HTTP 타이머가 종료되지 않았습니다.");
         } catch (InterruptedException interrupted) {

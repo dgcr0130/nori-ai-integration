@@ -44,16 +44,37 @@ public record AiIntegrationProperties(
         @DefaultValue("COOKIE") BrowserCredential browserCredential,
         String systemId, String issuer, String gatewayBaseUrl,
         Path serviceTokenFile, Path actorPrivateJwkFile, Path gatewayTokenFile, Path delegationKeyFile,
-        List<String> permissionCodes, String reviewPermission, List<Tool> tools) {
+        List<String> permissionCodes, String reviewPermission, List<Tool> tools,
+        Sse sse, Rpc rpc, ToolBudget tool, Database database, Runtime runtime) {
     private static final Pattern WHITESPACE = Pattern.compile("\\s");
     private static final JsonMapper JWK_MAPPER = JsonMapper.builder()
             .enable(StreamReadFeature.STRICT_DUPLICATE_DETECTION)
             .enable(DeserializationFeature.FAIL_ON_TRAILING_TOKENS)
             .build();
 
+    @org.springframework.boot.context.properties.bind.ConstructorBinding
     public AiIntegrationProperties {
         permissionCodes = permissionCodes == null ? List.of() : List.copyOf(permissionCodes);
         tools = tools == null ? List.of() : List.copyOf(tools);
+    }
+
+    public AiIntegrationProperties(boolean enabled, BrowserCredential browserCredential, String systemId, String issuer,
+            String gatewayBaseUrl, Path serviceTokenFile, Path actorPrivateJwkFile, Path gatewayTokenFile,
+            Path delegationKeyFile, List<String> permissionCodes, String reviewPermission, List<Tool> tools) {
+        this(enabled, browserCredential, systemId, issuer, gatewayBaseUrl, serviceTokenFile, actorPrivateJwkFile,
+                gatewayTokenFile, delegationKeyFile, permissionCodes, reviewPermission, tools, null, null, null, null, null);
+    }
+    public record Sse(int maxConnections, int bufferBytesPerConnection, java.time.Duration lifetime) {}
+    public record Rpc(int maxConnections, int bufferBytesPerConnection) {}
+    public record ToolBudget(int maxConcurrent, int maxQueued, java.time.Duration queueWaitLimit) {}
+    public record Database(int maximumPoolSize, int minimumIdle) {}
+    public record Runtime(String configRevision, String normalizedSha256, String relayPayloadSha256,
+            String peakEvidenceSha256, boolean activationRequiresFreshRuntimeVerification, java.util.Map<String,Object> limit) {
+        public Runtime(String configRevision,String normalizedSha256,String relayPayloadSha256,String peakEvidenceSha256,boolean activationRequiresFreshRuntimeVerification){
+            this(configRevision,normalizedSha256,relayPayloadSha256,peakEvidenceSha256,activationRequiresFreshRuntimeVerification,null);
+        }
+        @org.springframework.boot.context.properties.bind.ConstructorBinding
+        public Runtime { limit=limit==null?null:java.util.Map.copyOf(limit); }
     }
 
     public enum BrowserCredential { COOKIE, HEADER }

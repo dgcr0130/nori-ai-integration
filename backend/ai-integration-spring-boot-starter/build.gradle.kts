@@ -20,6 +20,7 @@ dependencies {
     api("org.springframework.boot:spring-boot-autoconfigure")
     api("jakarta.servlet:jakarta.servlet-api")
     implementation("tools.jackson.core:jackson-databind")
+    implementation("org.yaml:snakeyaml")
     implementation("org.springframework.security:spring-security-config")
     implementation("org.springframework.security:spring-security-web")
     implementation("org.apache.httpcomponents.client5:httpclient5")

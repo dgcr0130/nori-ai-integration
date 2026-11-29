@@ -22,6 +22,11 @@ import org.springframework.security.web.SecurityFilterChain;
 
 @SpringBootApplication
 public class HeaderExampleApplication {
+    @org.springframework.context.annotation.Bean
+    org.springframework.beans.factory.SmartInitializingSingleton exampleResourceVerification(com.nori.ai.integration.config.AiRuntimeResources resources) {
+        return resources::verifyDatabaseNotUsed;
+    }
+
     public static void main(String[] args) { SpringApplication.run(HeaderExampleApplication.class, args); }
 
     @Bean @Order(Ordered.LOWEST_PRECEDENCE)

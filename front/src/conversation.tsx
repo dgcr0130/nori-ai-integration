@@ -11,7 +11,7 @@ interface LogicalQuestion { path: string; body: string; key: string; query: stri
 interface ConversationEntry { id: string; title: string | null }
 interface Citation { number: number; evidenceId: string; sourceType: string; title: string | null }
 interface Answer { kind: string; text: string; citations: Citation[] }
-interface Result { jobId: string; jobStatus: string; answer: Answer | null; denied: boolean }
+interface Result { jobId: string; jobStatus: string; answer: Answer | null; diagnostics?: string[]; denied: boolean }
 interface Message { id: string; role: string; content: string | Result }
 interface Job { accepted: Accepted; active: boolean; lastId: string; interrupted: boolean }
 interface State {
@@ -67,6 +67,7 @@ function resultView(value: unknown): Result {
   const answer = payload?.answer === undefined || payload.answer === null ? null : object(payload.answer)
   return {
     jobId: text(root.jobId), jobStatus: text(root.jobStatus), denied: root.resultAccess === 'DENIED',
+    diagnostics: coverageDiagnostics(payload?.coverage),
     answer: answer === null ? null : {
       kind: text(answer.kind), text: displayAnswer(answer),
       citations: array(answer.citations).map(entry => {
@@ -78,6 +79,24 @@ function resultView(value: unknown): Result {
       }),
     },
   }
+}
+
+function coverageDiagnostics(value: unknown): string[] {
+  if (!Array.isArray(value)) return []
+  const diagnostics = value.flatMap(entry => {
+    if (typeof entry !== 'object' || entry === null || Array.isArray(entry)) return []
+    const row = object(entry)
+    const requirement = typeof row.requirement === 'object' && row.requirement !== null ? object(row.requirement) : null
+    const completion = requirement?.completion
+    const statuses: Record<string, string> = { DENIED: '자료를 읽을 권한을 확인해야 합니다.', SOURCE_UNAVAILABLE: '자료 원천을 사용할 수 없습니다.',
+      OUT_OF_RETENTION: '자료 보존 범위를 벗어났습니다.', UNSUPPORTED: '지원하지 않는 조회 범위가 있습니다.', NOT_EXECUTED: '실행되지 않은 조회 범위가 있습니다.',
+      COMPARISON_SIDE_MISSING: '비교할 자료 중 일부가 없습니다.', NO_APPROVED_CONDITION: '비교 조건을 추가로 확인해야 합니다.' }
+    const message = typeof row.status === 'string' ? statuses[row.status] : undefined
+    if (message) return [message]
+    if (typeof completion === 'string' && completion !== 'ANSWERED') return ['요청과 답변의 근거 연결을 추가로 확인해야 합니다.']
+    return []
+  })
+  return [...new Set(diagnostics)]
 }
 
 function acceptedView(value: unknown): Accepted {
@@ -93,6 +112,8 @@ export class ConversationModel {
   private generation = 0
   private disposed = false
   private stream: AbortController | null = null
+  private eventJob = ''
+  private readonly eventIds = new Set<string>()
   private sourceRevision = 0
   private reviewRevision = 0
   private validation: Promise<void> | null = null
@@ -126,6 +147,7 @@ export class ConversationModel {
   }
   private clear(): void {
     this.generation++
+    this.eventJob = ''; this.eventIds.clear()
     this.sessionFlight?.controller.abort(); this.sessionFlight = null
     this.conversationRevision++
     this.detailTarget = null
@@ -621,6 +643,7 @@ export class ConversationModel {
     const stream = new AbortController()
     this.stream = stream
     this.update({ job: { ...job, interrupted: false }, notice: '' })
+    if (this.eventJob !== job.accepted.jobId) { this.eventJob = job.accepted.jobId; this.eventIds.clear() }
     let terminal = false
     let failure: unknown
     try {
@@ -629,6 +652,8 @@ export class ConversationModel {
         if (stream.signal.aborted) return
         const current = this.state.job
         if (!current) return
+        if (event.id && this.eventIds.has(event.id)) return
+        if (event.id) this.eventIds.add(event.id)
         const ended = terminalEvents.has(event.event)
         this.update({ job: { ...current, lastId: event.id, active: !ended },
           progress: [...this.state.progress, `${event.event} ${event.data}`] })
@@ -734,6 +759,7 @@ function AnswerView({ result, model }: { result: Result; model: ConversationMode
   // 실제 부족의 의미는 보존한다. 본문에 이미 있는 안내는 중복 장식으로 붙이지 않는다.
   const partialInBody = result.answer && /일부 자료|확인할 수 없|정리하지 못|최신 자료|확정할 수 없/.test(result.answer.text)
   return <section aria-label="답변">
+    {!!result.diagnostics?.length && <aside aria-label="추가 근거 진단" className="muted">{result.diagnostics.map(message => <p key={message}>{message}</p>)}</aside>}
     {exceptional && <p className="muted">{statusLabel(result.jobStatus)}</p>}
     {!exceptional && !partial && !result.answer && <p className="muted">{statusLabel(result.jobStatus)}</p>}
     {!exceptional && partial && !partialInBody && <p className="muted">일부 자료를 확인할 수 없습니다.</p>}

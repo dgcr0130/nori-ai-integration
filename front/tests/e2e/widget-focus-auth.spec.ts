@@ -86,12 +86,12 @@ test('정상 focus는 열린 의견·피드백 초안을 유지하고 활성 SSE
   const streams = backend.apiRequests.filter(row => row.path.endsWith('/events')).length
   await page.evaluate(() => window.dispatchEvent(new Event('focus')))
   await expect(page.getByRole('button', { name: '새 대화', exact: true })).toBeDisabled()
-  backend.event(job, 'job.started', '1')
+  backend.event(job, 'job.started', '2')
   await expect(page.getByRole('log')).toContainText('준비')
   expect(backend.openStreams).toBe(1)
   expect(backend.apiRequests.filter(row => row.path.endsWith('/events'))).toHaveLength(streams)
   expect(backend.jobs.size).toBe(1)
-  backend.event(job, 'job.completed', '2')
+  backend.event(job, 'job.completed', '3')
   await expect(page.getByRole('region', { name: '답변', exact: true })).toBeVisible()
   await reveal(page, '의견 남기기')
   await page.getByRole('textbox', { name: '지적', exact: true }).fill('피드백 초안')
@@ -118,7 +118,7 @@ for (const failure of ['503', 'transport', 'invalid', 'empty-subject', 'invalid-
         if (failure === 'transport') return route.abort('failed')
         if (failure === '503') return route.fulfill({ status: 503, json: { code: 'AUTH_UNAVAILABLE', message: '인증 확인 불가' } })
         return route.fulfill({ json: failure === 'invalid' ? { subject: 'alice', canReview: 'wrong' }
-          : { subject: failure === 'empty-subject' ? '' : 'alice', canReview: true, integrationVersion: '1.0.6',
+          : { subject: failure === 'empty-subject' ? '' : 'alice', canReview: true, integrationVersion: '1.0.7',
             csrf: failure === 'invalid-csrf' ? { headerName: '', token: 'invalid' } : null } })
       })
       await page.evaluate(() => window.dispatchEvent(new Event('focus')))
@@ -211,7 +211,7 @@ test('동기 인증 무효화는 최소화·늦은 세션 성공을 무시하고
   await page.route('**/session', async route => {
     if (started) return route.continue()
     started = true; await held
-    await route.fulfill({ json: { subject: 'alice', canReview: true, integrationVersion: '1.0.6', csrf: { headerName: 'X-Nori-AI-CSRF', token: 'stale' } } })
+    await route.fulfill({ json: { subject: 'alice', canReview: true, integrationVersion: '1.0.7', csrf: { headerName: 'X-Nori-AI-CSRF', token: 'stale' } } })
     finished = true
   })
   try {

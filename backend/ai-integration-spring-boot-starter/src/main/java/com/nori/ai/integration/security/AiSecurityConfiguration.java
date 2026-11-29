@@ -3,6 +3,7 @@ package com.nori.ai.integration.security;
 import com.nori.ai.integration.api.AiRequestIdentityResolver;
 import com.nori.ai.integration.api.AiToolRegistration;
 import com.nori.ai.integration.config.AiIntegrationProperties;
+import com.nori.ai.integration.config.AiRuntimeResources;
 import com.nori.ai.integration.observability.AiRequestLog;
 import com.nori.ai.integration.web.AiBrowserController;
 import com.nori.ai.integration.web.AiGatewayRelay;
@@ -43,7 +44,19 @@ public class AiSecurityConfiguration {
     // 내부 체인을 추가할 때도 공통 jar의 체인 이름은 이 집합에서 함께 관리한다.
     private static final Set<String> INTEGRATION_CHAIN_BEAN_NAMES = Set.of("aiBrowserSecurityFilterChain", "aiInternalSecurityFilterChain");
 
-    @Bean AiToolDispatcher aiToolDispatcher() { return new AiToolDispatcher(Clock.systemUTC()); }
+    @Bean SmartInitializingSingleton aiRuntimeDatabaseVerifier(AiRuntimeResources resources,ConfigurableListableBeanFactory beans) {
+        return ()->{
+            if(resources.properties().tools().isEmpty())return;
+            var sources=beans.getBeansOfType(javax.sql.DataSource.class);
+            if(sources.size()!=1)return;
+            var source=sources.values().iterator().next();
+            try { resources.verifyDatabase(((Number)source.getClass().getMethod("getMaximumPoolSize").invoke(source)).intValue(),
+                    ((Number)source.getClass().getMethod("getMinimumIdle").invoke(source)).intValue()); }
+            catch(ReflectiveOperationException unavailable){throw new IllegalStateException("AI 업무 DB 실제 풀 예산을 확인할 수 없습니다.",unavailable);}
+        };
+    }
+    @Bean AiRuntimeResources aiRuntimeResources(AiIntegrationProperties properties) { return new AiRuntimeResources(properties); }
+    @Bean AiToolDispatcher aiToolDispatcher(AiRuntimeResources resources) { return new AiToolDispatcher(Clock.systemUTC(), resources); }
     @Bean AiToolEnvelopeAssembler aiToolEnvelopeAssembler() { return new AiToolEnvelopeAssembler(); }
     @Bean AiInternalQueryController aiInternalQueryController(AiIntegrationProperties properties, AiDelegationCodec codec,
             AiToolDispatcher dispatcher, AiToolEnvelopeAssembler assembler, List<AiToolRegistration> registrations) {
@@ -82,7 +95,7 @@ public class AiSecurityConfiguration {
     @Bean AiActorSigner aiActorSigner(AiIntegrationProperties properties, AiDelegationCodec codec) {
         return new AiActorSigner(properties, codec, Clock.systemUTC());
     }
-    @Bean AiGatewayRelay aiGatewayRelay(AiIntegrationProperties properties) { return new AiGatewayRelay(properties); }
+    @Bean AiGatewayRelay aiGatewayRelay(AiIntegrationProperties properties, AiRuntimeResources resources) { return new AiGatewayRelay(properties, resources); }
     @Bean AiSseRelay aiSseRelay(AiGatewayRelay gateway, AiIdentityService identities) { return new AiSseRelay(gateway, identities); }
     @Bean AiBrowserController aiBrowserController(AiIntegrationProperties properties, AiActorSigner signer,
             AiGatewayRelay gateway, AiSseRelay sse) { return new AiBrowserController(properties, signer, gateway, sse); }

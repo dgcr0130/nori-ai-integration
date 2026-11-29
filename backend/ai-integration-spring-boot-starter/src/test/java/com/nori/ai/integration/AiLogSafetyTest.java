@@ -123,7 +123,7 @@ class AiLogSafetyTest {
                             "gatewayRequestId=0f5f4155-cd17-4921-800d-d1b948dbb4a0", "stage=identity httpStatus=503 code=AUTH_UNAVAILABLE",
                             "stage=identity httpStatus=500 code=AUTH_RESULT_INVALID", "stage=sign httpStatus=500 code=SIGNING_FAILED",
                             "stage=relay httpStatus=409 code=REVIEW_CONFLICT", "stage=connect httpStatus=202 code=GATEWAY_UNAVAILABLE",
-                            "integrationVersion=1.0.6", "direction=browser-to-gateway");
+                            "integrationVersion=1.0.7", "direction=browser-to-gateway");
                     for (String secret : List.of("SECRET_MARKER", "fixture_subject", "fixture-service-credential-never-log", assertion,
                             claims.get("dlg").asString(), claims.get("pdg").asString(), Files.readString(keys.properties().delegationKeyFile()),
                             PhaseTwoFixtures.JSON.readTree(Files.readString(keys.properties().actorPrivateJwkFile())).get("d").asString())) {
@@ -164,9 +164,9 @@ class AiLogSafetyTest {
                     catch (InterruptedException interrupted) { Thread.currentThread().interrupt(); }
                     finally { finished.countDown(); }
                 };
-                var streaming = new com.nori.ai.integration.config.AiIntegrationProperties(true, BrowserCredential.HEADER,
+                var streaming = AiResourceBudgetTest.budget(new com.nori.ai.integration.config.AiIntegrationProperties(true, BrowserCredential.HEADER,
                         props.systemId(), props.issuer(), gateway.base(), props.serviceTokenFile(), props.actorPrivateJwkFile(), null,
-                        props.delegationKeyFile(), props.permissionCodes(), props.reviewPermission(), List.of());
+                        props.delegationKeyFile(), props.permissionCodes(), props.reviewPermission(), List.of()), 35, 25, 2, 98);
                 var timers = new PhaseTwoFixtures.ManualTimers();
                 var executor = Executors.newSingleThreadExecutor(Thread.ofPlatform().name("phase2-timeout-test").factory());
                 try (var relay = new AiGatewayRelay(streaming, timers)) {

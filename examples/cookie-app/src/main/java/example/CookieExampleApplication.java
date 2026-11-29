@@ -26,6 +26,11 @@ import org.springframework.security.web.context.HttpSessionSecurityContextReposi
 
 @SpringBootApplication
 public class CookieExampleApplication {
+    @org.springframework.context.annotation.Bean
+    org.springframework.beans.factory.SmartInitializingSingleton exampleResourceVerification(com.nori.ai.integration.config.AiRuntimeResources resources) {
+        return resources::verifyDatabaseNotUsed;
+    }
+
     public static void main(String[] args) { SpringApplication.run(CookieExampleApplication.class, args); }
 
     @Bean UserDetailsService exampleUsers(@Value("${example.login-password}") String password) {

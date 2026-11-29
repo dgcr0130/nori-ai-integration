@@ -28,14 +28,13 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import org.apache.hc.client5.http.classic.methods.HttpUriRequestBase;
 
 public final class AiSseRelay implements AutoCloseable {
-    private static final int MAX_CONNECTIONS = 32;
     private static final int CHECK_SECONDS = 15;
-    private static final int LIFETIME_SECONDS = 180;
-    private static final int MAX_PENDING_BYTES = 65_536;
     private final AiGatewayRelay gateway;
+    private final java.util.concurrent.Semaphore slots;
     private final AiIdentityService identities;
     private final ScheduledThreadPoolExecutor timers;
     private final ThreadPoolExecutor readers;
+    private final java.util.concurrent.ExecutorService guards=java.util.concurrent.Executors.newVirtualThreadPerTaskExecutor();
     private final Set<Stream> active = ConcurrentHashMap.newKeySet();
     private final AtomicBoolean closed = new AtomicBoolean();
 
@@ -49,32 +48,49 @@ public final class AiSseRelay implements AutoCloseable {
         this.identities = identities;
         this.timers = timers;
         this.timers.setRemoveOnCancelPolicy(true);
-        readers = new ThreadPoolExecutor(0, MAX_CONNECTIONS, 30, TimeUnit.SECONDS, new SynchronousQueue<>(),
-                Thread.ofPlatform().daemon().name("nori-ai-sse-reader-", 0).factory());
+        int maximum=gateway.resources().properties().sse().maxConnections();
+        slots=new java.util.concurrent.Semaphore(maximum);
+        gateway.resources().registerDrain(()->active.isEmpty(),()->{closed.set(true);active.forEach(Stream::close);});
+        readers = new ThreadPoolExecutor(0, maximum, 30, TimeUnit.SECONDS, new SynchronousQueue<>(),
+                Thread.ofVirtual().name("nori-ai-sse-reader-", 0).factory());
     }
 
     public void start(HttpServletRequest request, HttpServletResponse response, HttpUriRequestBase upstream,
             AiRequestIdentity identity, AiRequestLog log) throws IOException {
-        if (closed.get()) throw new Failure(503, "GATEWAY_UNAVAILABLE", "connect");
-        var stream = new Stream(request, response, upstream, identity, log);
-        active.add(stream);
+        final Stream stream;
+        synchronized(gateway.resources()){
+            if(closed.get() || !gateway.resources().ready() || !slots.tryAcquire())throw new Failure(503,"GATEWAY_UNAVAILABLE","connect");
+            try{stream=new Stream(request,response,upstream,identity,log);}
+            catch(RuntimeException failure){slots.release();throw failure;}
+            active.add(stream);
+        }
         stream.async.addListener(stream);
-        stream.async.setTimeout(TimeUnit.SECONDS.toMillis(LIFETIME_SECONDS));
+        stream.async.setTimeout(gateway.resources().properties().sse().lifetime().toMillis());
         try {
-            stream.heartbeat = timers.scheduleAtFixedRate(stream::tick, CHECK_SECONDS, CHECK_SECONDS, TimeUnit.SECONDS);
-            stream.deadline = timers.schedule(stream::close, LIFETIME_SECONDS, TimeUnit.SECONDS);
+            synchronized(stream){
+                stream.heartbeat = timers.scheduleAtFixedRate(stream::tick, CHECK_SECONDS, CHECK_SECONDS, TimeUnit.SECONDS);
+                stream.deadline = timers.schedule(stream::close, gateway.resources().properties().sse().lifetime().toMillis(), TimeUnit.MILLISECONDS);
+                if(stream.ended.get()){stream.heartbeat.cancel(false);stream.deadline.cancel(false);}
+            }
             readers.execute(stream::read);
         } catch (RejectedExecutionException exhausted) {
             log.error(response, new Failure(503, "GATEWAY_UNAVAILABLE", "connect"));
             stream.close();
+            stream.taskFinished();
         }
     }
 
     public int activeConnections() { return active.size(); }
     public int pendingTimers() { return timers.getQueue().size(); }
+    public int activeReaders(){return readers.getActiveCount();}
+    public long activeGuards(){return active.stream().filter(stream->stream.guardHeld.get()).count();}
+    public long pendingBytes(){return active.stream().mapToLong(Stream::pendingBytes).sum();}
 
     private final class Stream implements AsyncListener, WriteListener {
         private final HttpServletRequest request;
+        private final AiRequestSnapshot.Captured captured;
+        private final AtomicBoolean guardRunning=new AtomicBoolean();
+        private final AtomicBoolean guardHeld=new AtomicBoolean();
         private final HttpServletResponse response;
         private final HttpUriRequestBase upstream;
         private final AiRequestIdentity initial;
@@ -88,12 +104,18 @@ public final class AiSseRelay implements AutoCloseable {
         private volatile ScheduledFuture<?> deadline;
         private int queued;
         private boolean draining;
+        private boolean written;
+        private boolean headersFlushed;
+        private boolean heartbeatPending;
+        private final AtomicBoolean taskEnded=new AtomicBoolean();
+        private final AtomicBoolean returned=new AtomicBoolean();
         private boolean completing;
         private boolean containerError;
 
         Stream(HttpServletRequest request, HttpServletResponse response, HttpUriRequestBase upstream,
                 AiRequestIdentity initial, AiRequestLog log) {
-            this.request = request;
+            captured=AiRequestSnapshot.capture(request);
+            this.request=captured.request();
             this.response = response;
             this.upstream = upstream;
             this.initial = initial;
@@ -102,7 +124,8 @@ public final class AiSseRelay implements AutoCloseable {
         }
 
         void read() {
-            try (var opened = gateway.open(upstream)) {
+            try (var opened = gateway.openSse(upstream)) {
+                try {
                 synchronized (this) {
                     if (ended.get()) return;
                     gateway.copyHeaders(opened, response, log);
@@ -112,65 +135,96 @@ public final class AiSseRelay implements AutoCloseable {
                     }
                     downstream = response.getOutputStream();
                     downstream.setWriteListener(this);
-                    response.flushBuffer();
                 }
                 if (opened.getCode() < 200 || opened.getCode() >= 300) {
-                    byte[] body = opened.getEntity() == null ? new byte[0] : opened.getEntity().getContent().readAllBytes();
-                    gateway.record(opened.getCode(), body, log);
-                    enqueue(body);
+                    var captured=new java.io.ByteArrayOutputStream();
+                    int budget=gateway.resources().properties().sse().bufferBytesPerConnection();
+                    if(opened.getEntity()!=null){var input=opened.getEntity().getContent();byte[] bytes=new byte[Math.max(1,Math.min(4096,budget/2))];int count;
+                        while(!ended.get()&&(count=input.read(bytes))!=-1){if(captured.size()+count<=budget/2)captured.write(bytes,0,count);enqueue(bytes,count);}}
+                    gateway.record(opened.getCode(),captured.toByteArray(),log);
                     finish();
                     return;
                 }
                 log.record("connect", opened.getCode(), null, null, null);
                 if (opened.getEntity() != null) {
                     var input = opened.getEntity().getContent();
-                    byte[] buffer = new byte[4096];
+                    byte[] buffer = new byte[Math.min(4096,gateway.resources().properties().sse().bufferBytesPerConnection())];
                     int count;
                     while (!ended.get() && (count = input.read(buffer)) != -1) {
-                        int end = parser.accept(buffer, count);
-                        enqueue(Arrays.copyOf(buffer, end));
-                        if (parser.terminal) break;
+                        synchronized(this){
+                            int end=parser.accept(buffer,count);enqueue(buffer,end);
+                            flushHeartbeat();
+                            if(parser.terminal)break;
+                        }
                     }
                 }
                 finish();
+                } catch(IOException | RuntimeException failure){
+                    // close()가 무한 SSE 본문을 먼저 소비하지 않도록 오류 경계에서 교환을 먼저 취소합니다.
+                    upstream.cancel();throw failure;
+                }
             } catch (SocketTimeoutException timeout) {
                 fail(new Failure(504, "GATEWAY_TIMEOUT", "connect"));
             } catch (IOException failure) {
                 if (!ended.get()) fail(new Failure(503, "GATEWAY_UNAVAILABLE", "connect"));
-            } catch (IllegalStateException failure) {
+            } catch (RuntimeException failure) {
                 if (!ended.get()) fail(new Failure(503, "GATEWAY_UNAVAILABLE", "relay"));
+            } finally { taskFinished(); }
+        }
+
+        void taskFinished(){taskEnded.set(true);returnIfFinished();}
+        void returnIfFinished(){if(taskEnded.get()&&ended.get()&&!guardHeld.get()&&returned.compareAndSet(false,true)){active.remove(this);slots.release();}}
+
+        synchronized void tick() {
+            if(ended.get() || !guardHeld.compareAndSet(false,true))return;
+            guardRunning.set(true);
+            try {guards.execute(()->{
+                try {
+                AiRequestIdentity current=null;Failure denied=null;
+                try {current=identities.current(request);}catch(Failure failure){denied=failure;}
+                synchronized(this){
+                    guardRunning.set(false);
+                    if(!ended.get()) {
+                        if(denied!=null || !initial.equals(current)) {log.record("identity",response.getStatus(),denied==null?null:denied.code(),null,null);close();}
+                        else try {if(downstream!=null&&!draining)heartbeatPending=true;flushHeartbeat();drain();}
+                        catch(IOException disconnected){close();}
+                    }
+                }
+                } finally {guardRunning.set(false);guardHeld.set(false);returnIfFinished();}
+            });}catch(RejectedExecutionException rejected){guardRunning.set(false);guardHeld.set(false);close();returnIfFinished();}
+        }
+
+        private void flushHeartbeat()throws IOException{
+            if(heartbeatPending && parser.boundary && !parser.terminal && !ended.get() && !guardRunning.get()){
+                heartbeatPending=false;enqueue(": keepalive\n\n".getBytes(StandardCharsets.US_ASCII));
+            }
+        }
+        void enqueue(byte[] bytes)throws IOException{enqueue(bytes,bytes.length);}
+        synchronized void enqueue(byte[] bytes,int length) throws IOException {
+            if(ended.get() || length==0)return;
+            int maximum=gateway.resources().properties().sse().bufferBytesPerConnection();
+            // heartbeat도 작은 유효 예산에 맞게 나누며 빠른 소비자를 프레임 크기만으로 거절하지 않습니다.
+            for(int offset=0;offset<length&&!ended.get();){
+                int count=Math.min(maximum,length-offset);
+                if((long)queued+count>maximum){log.record("relay",response.getStatus(),"GATEWAY_UNAVAILABLE",null,null);close();return;}
+                output.add(Arrays.copyOfRange(bytes,offset,offset+count));queued+=count;offset+=count;drain();
             }
         }
 
-        synchronized void tick() {
-            // 종료 뒤에는 컨테이너가 요청·응답 객체를 재사용하므로 신원 확인·기록·쓰기를 모두 잠금 안에서 종료 전에만 한다.
-            if (ended.get()) return;
-            try {
-                if (!initial.equals(identities.current(request))) { close(); return; }
-                if (downstream != null && !draining) enqueue(": keepalive\n\n".getBytes(StandardCharsets.US_ASCII));
-            } catch (Failure failure) { log.record("identity", response.getStatus(), failure.code(), null, null); close(); }
-            catch (IOException disconnected) { log.record("relay", response.getStatus(), "GATEWAY_UNAVAILABLE", null, null); close(); }
-        }
-
-        synchronized void enqueue(byte[] bytes) throws IOException {
-            if (ended.get() || bytes.length == 0) return;
-            // 느린 브라우저 하나가 연결·메모리를 무제한 점유하지 않게 한다.
-            if (queued + bytes.length > MAX_PENDING_BYTES) { log.record("relay", response.getStatus(), "GATEWAY_UNAVAILABLE", null, null); close(); return; }
-            output.add(bytes);
-            queued += bytes.length;
-            drain();
-        }
-
         private void drain() throws IOException {
-            while (!ended.get() && downstream != null && downstream.isReady() && !output.isEmpty()) {
-                byte[] bytes = output.remove();
-                queued -= bytes.length;
-                downstream.write(bytes);
+            if(ended.get() || guardRunning.get() || downstream==null)return;
+            if(!headersFlushed){if(!downstream.isReady())return;downstream.flush();headersFlushed=true;}
+            while (!ended.get() && !guardRunning.get() && downstream != null && downstream.isReady() && !output.isEmpty()) {
+                byte[] bytes = output.peek();
+                if(!written){downstream.write(bytes);written=true;}
+                if(!downstream.isReady())return;
                 downstream.flush();
+                output.remove();queued-=bytes.length;written=false;
             }
             if (draining && output.isEmpty()) close();
         }
 
+        synchronized int pendingBytes(){return queued;}
         synchronized void finish() throws IOException { draining = true; drain(); }
         @Override public synchronized void onWritePossible() throws IOException { drain(); }
         @Override public void onError(Throwable failure) { close(); }
@@ -183,7 +237,7 @@ public final class AiSseRelay implements AutoCloseable {
         }
 
         void close() {
-            if (release()) complete();
+            try { release(); } finally { if(ended.get())complete(); }
         }
 
         /**
@@ -191,10 +245,12 @@ public final class AiSseRelay implements AutoCloseable {
          * 이 리스너는 startAsync 직후 첫 번째로 등록되어 onError가 가장 먼저 호출되므로, 같은 잠금으로 onError 진입 전에만 여기서 끝내고
          * 그 뒤의 종료는 onError(컨테이너 스레드)가 맡는다.
          */
-        private synchronized void complete() {
-            if (completing || containerError) return;
-            completing = true;
-            async.complete();
+        private void complete() {
+            captured.end().run();
+            synchronized(this){
+                if(completing || containerError)return;
+                completing=true;async.complete();
+            }
         }
 
         boolean release() {
@@ -217,7 +273,9 @@ public final class AiSseRelay implements AutoCloseable {
                 upstream.cancel();
             } finally {
                 // ended가 true가 되면 다시 정리할 기회가 없으므로 정리 단계가 실패해도 연결 자리는 반드시 반납한다.
-                active.remove(this);
+                captured.end().run();
+                // 처리기와 출력 연결이 모두 끝나야 점유를 한 번 반환합니다.
+                returnIfFinished();
             }
             log.record("relay", status, null, null, null);
             return true;
@@ -227,6 +285,7 @@ public final class AiSseRelay implements AutoCloseable {
         @Override public void onError(AsyncEvent event) {
             synchronized (this) { containerError = true; }
             release();
+            captured.end().run();
             synchronized (this) {
                 // 브라우저 쓰기 실패처럼 응용 스레드가 먼저 종료를 시작했어도 아직 complete하지 않았으면 컨테이너 스레드가 끝낸다.
                 if (completing) return;
@@ -242,20 +301,21 @@ public final class AiSseRelay implements AutoCloseable {
         private String event = "";
         private boolean longLine;
         private boolean terminal;
+        private boolean boundary=true;
         int accept(byte[] bytes, int length) {
             for (int index = 0; index < length; index++) {
                 int value = bytes[index] & 0xff;
-                if (value == '\r') continue;
+                if(value=='\r'){boundary=false;continue;}
                 if (value == '\n') {
                     if (line.isEmpty() && !longLine) {
+                        boundary=true;
                         terminal = Set.of("job.completed", "job.partial", "job.failed", "job.cancelled").contains(event);
                         event = "";
                         if (terminal) return index + 1;
-                    } else if (!longLine && line.toString().startsWith("event:")) event = line.substring(6).strip();
+                    } else {boundary=false;if(!longLine && line.toString().startsWith("event:"))event=line.substring(6).strip();}
                     line.setLength(0);
                     longLine = false;
-                } else if (line.length() < 128) line.append((char) value);
-                else longLine = true;
+                } else {boundary=false;if(line.length()<128)line.append((char)value);else longLine=true;}
             }
             return length;
         }
@@ -263,11 +323,13 @@ public final class AiSseRelay implements AutoCloseable {
 
     @Override public void close() {
         closed.set(true);
+        gateway.resources().beginDrain();
         active.forEach(Stream::close);
         timers.shutdownNow();
         readers.shutdownNow();
+        guards.shutdownNow();
         try {
-            if (!timers.awaitTermination(5, TimeUnit.SECONDS) || !readers.awaitTermination(5, TimeUnit.SECONDS)) {
+            if (!timers.awaitTermination(5, TimeUnit.SECONDS) || !readers.awaitTermination(5, TimeUnit.SECONDS) || !guards.awaitTermination(5, TimeUnit.SECONDS)) {
                 throw new IllegalStateException("AI 스트림 실행 자원이 종료되지 않았습니다.");
             }
         } catch (InterruptedException interrupted) {

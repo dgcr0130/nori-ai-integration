@@ -38,6 +38,7 @@ import org.springframework.mock.web.MockHttpServletResponse;
 
 @TestInstance(TestInstance.Lifecycle.PER_CLASS)
 class AiSseRelayTest {
+    private static final com.nori.ai.integration.api.AiRequestIdentity STREAM_IDENTITY=new com.nori.ai.integration.api.AiRequestIdentity(true,"fixture_subject",java.util.Set.of("AI_READ","AI_REVIEW"));
     @TempDir static Path directory;
     PhaseTwoFixtures.Gateway gateway;
     PhaseTwoFixtures.App app;
@@ -229,39 +230,128 @@ class AiSseRelayTest {
                     @Override public boolean cancel() { super.cancel(); throw new IllegalStateException("cleanup-failure"); }
                 };
                 prepared.headerIterator().forEachRemaining(failing::addHeader);
-                own.start(request, new MockHttpServletResponse(), failing, identities.current(request),
+                var writable=new MockHttpServletResponse(){@Override public jakarta.servlet.ServletOutputStream getOutputStream(){return new jakarta.servlet.ServletOutputStream(){public boolean isReady(){return false;}public void setWriteListener(jakarta.servlet.WriteListener listener){}public void write(int value){}};}};
+                own.start(request, writable, failing, identities.current(request),
                         new com.nori.ai.integration.observability.AiRequestLog(properties));
                 assertThat(source.started.await(5, TimeUnit.SECONDS)).isTrue();
                 assertThat(own.activeConnections()).isEqualTo(1);
                 org.assertj.core.api.Assertions.assertThatThrownBy(timers::expire).hasMessage("cleanup-failure");
-                assertThat(own.activeConnections()).isZero();
+                await().atMost(Duration.ofSeconds(5)).untilAsserted(()->assertThat(own.activeConnections()).isZero());
                 assertThat(own.pendingTimers()).isZero();
             }
         } finally { gateway.streaming = null; }
     }
 
-    @Test void streamAdmissionDoesNotAccumulateMoreThan32ReadersOrTimers() throws Exception {
-        var properties = PhaseTwoFixtures.keys(directory.resolve("bounded"), gateway.base(), BrowserCredential.HEADER,
-                List.of("AI_READ", "AI_REVIEW")).properties();
-        var release = new CountDownLatch(1);
-        gateway.streaming = exchange -> {
-            try (exchange) { release.await(); }
-            catch (InterruptedException interrupted) { Thread.currentThread().interrupt(); }
-        };
-        try (var ownGateway = new com.nori.ai.integration.web.AiGatewayRelay(properties)) {
-            var identities = new com.nori.ai.integration.security.AiIdentityService(request -> PhaseTwoFixtures.LOGGED_IN, properties);
-            try (var own = new AiSseRelay(ownGateway, identities, new PhaseTwoFixtures.ManualTimers())) {
-                for (int index = 0; index < 34; index++) {
-                    var request = new MockHttpServletRequest("GET", "/api/ai/v1/analyses/job/events"); request.setAsyncSupported(true);
-                    var response = new MockHttpServletResponse();
-                    own.start(request, response, ownGateway.prepare(request, "/v1/analyses/job/events", new byte[0], "fixture"),
-                            identities.current(request), new com.nori.ai.integration.observability.AiRequestLog(properties));
-                    if (index >= 32) assertThat(response.getStatus()).isEqualTo(503);
+    @Test void streamAdmissionUsesDerivedConnectionBudgetAndFiniteTimers() throws Exception {
+        var properties=PhaseTwoFixtures.keys(directory.resolve("bounded"),gateway.base(),BrowserCredential.HEADER,List.of("AI_READ","AI_REVIEW")).properties();
+        var release=new CountDownLatch(1);gateway.streaming=exchange->{try(exchange){release.await();}catch(InterruptedException interrupted){Thread.currentThread().interrupt();}};
+        try(var ownGateway=new com.nori.ai.integration.web.AiGatewayRelay(properties)){
+            var identities=new com.nori.ai.integration.security.AiIdentityService(request->PhaseTwoFixtures.LOGGED_IN,properties);
+            try(var own=new AiSseRelay(ownGateway,identities,new PhaseTwoFixtures.ManualTimers())){
+                int maximum=properties.sse().maxConnections();
+                for(int index=0;index<maximum+2;index++){
+                    var request=new MockHttpServletRequest("GET","/events");request.setAsyncSupported(true);var response=new MockHttpServletResponse();
+                    var prepared=ownGateway.prepare(request,"/v1/analyses/job/events",new byte[0],"fixture");
+                    if(index>=maximum)org.assertj.core.api.Assertions.assertThatThrownBy(()->own.start(request,response,prepared,STREAM_IDENTITY,new com.nori.ai.integration.observability.AiRequestLog(properties)))
+                            .isInstanceOfSatisfying(com.nori.ai.integration.security.AiIdentityService.Failure.class,failure->assertThat(failure.status()).isEqualTo(503));
+                    else own.start(request,response,prepared,STREAM_IDENTITY,new com.nori.ai.integration.observability.AiRequestLog(properties));
                 }
-                assertThat(own.activeConnections()).isEqualTo(32);
-                assertThat(own.pendingTimers()).isEqualTo(64);
+                assertThat(own.activeConnections()).isEqualTo(maximum);assertThat(own.pendingTimers()).isEqualTo(maximum*2);
             }
-        } finally { release.countDown(); gateway.streaming = null; }
+        }finally{release.countDown();gateway.streaming=null;}
+    }
+
+    @Test void heartbeatWaitsForCompleteFrameAndPreservesSplitPayloadBytes() throws Exception {
+        var properties=PhaseTwoFixtures.keys(directory.resolve("split-frame"),gateway.base(),BrowserCredential.HEADER,List.of("AI_READ","AI_REVIEW")).properties();
+        try(var source=new Source();var ownGateway=new com.nori.ai.integration.web.AiGatewayRelay(properties)){
+            gateway.streaming=source;var identities=new com.nori.ai.integration.security.AiIdentityService(request->PhaseTwoFixtures.LOGGED_IN,properties);var ownTimers=new PhaseTwoFixtures.ManualTimers();
+            try(var own=new AiSseRelay(ownGateway,identities,ownTimers)){
+                var bytes=new java.io.ByteArrayOutputStream();var request=new MockHttpServletRequest("GET","/events");request.setAsyncSupported(true);
+                var response=new MockHttpServletResponse(){@Override public jakarta.servlet.ServletOutputStream getOutputStream(){return new jakarta.servlet.ServletOutputStream(){public boolean isReady(){return true;}public void setWriteListener(jakarta.servlet.WriteListener listener){}public void write(int value){bytes.write(value);}};}};
+                own.start(request,response,ownGateway.prepare(request,"/events",new byte[0],"fixture"),STREAM_IDENTITY,new com.nori.ai.integration.observability.AiRequestLog(properties));
+                assertThat(source.started.await(5,TimeUnit.SECONDS)).isTrue();await().untilAsserted(()->assertThat(bytes.toString(StandardCharsets.UTF_8)).isEqualTo(": connected\n\n"));
+                String first="id: 2\nevent: job.progress\ndata: {\"job";String second="Id\":\"한글\"}\n\n";source.send(first);
+                await().untilAsserted(()->assertThat(bytes.toString(StandardCharsets.UTF_8)).isEqualTo(": connected\n\n"+first));ownTimers.tick();await().untilAsserted(()->assertThat(own.activeGuards()).isZero());
+                assertThat(bytes.toString(StandardCharsets.UTF_8)).isEqualTo(": connected\n\n"+first);source.send(second);
+                await().untilAsserted(()->assertThat(bytes.toString(StandardCharsets.UTF_8)).isEqualTo(": connected\n\n"+first+second+": keepalive\n\n"));
+                String terminal="id: 3\nevent: job.completed\ndata: 완료\n\n";source.send(terminal);await().untilAsserted(()->assertThat(own.activeConnections()).isZero());
+                assertThat(bytes.toString(StandardCharsets.UTF_8)).isEqualTo(": connected\n\n"+first+second+": keepalive\n\n"+terminal);assertThat(own.pendingTimers()).isZero();
+            }
+        }finally{gateway.streaming=null;}
+    }
+
+    @ParameterizedTest @ValueSource(ints={1,8,12,64})
+    void smallValidBufferDeliversNormalFramesHeartbeatAndTerminal(int budget) throws Exception {
+        var p=PhaseTwoFixtures.keys(directory.resolve("small-"+budget),gateway.base(),BrowserCredential.HEADER,List.of("AI_READ","AI_REVIEW")).properties();
+        var sse=new com.nori.ai.integration.config.AiIntegrationProperties.Sse(p.sse().maxConnections(),budget,p.sse().lifetime());
+        var draft=new com.nori.ai.integration.config.AiIntegrationProperties(p.enabled(),p.browserCredential(),p.systemId(),p.issuer(),p.gatewayBaseUrl(),p.serviceTokenFile(),p.actorPrivateJwkFile(),p.gatewayTokenFile(),p.delegationKeyFile(),p.permissionCodes(),p.reviewPermission(),p.tools(),sse,p.rpc(),p.tool(),p.database(),p.runtime());
+        var m=new com.nori.ai.integration.config.AiIntegrationProperties.Runtime(p.runtime().configRevision(),p.runtime().normalizedSha256(),com.nori.ai.integration.config.AiRuntimeResources.payloadHash(draft),p.runtime().peakEvidenceSha256(),true);
+        var properties=new com.nori.ai.integration.config.AiIntegrationProperties(p.enabled(),p.browserCredential(),p.systemId(),p.issuer(),p.gatewayBaseUrl(),p.serviceTokenFile(),p.actorPrivateJwkFile(),p.gatewayTokenFile(),p.delegationKeyFile(),p.permissionCodes(),p.reviewPermission(),p.tools(),sse,p.rpc(),p.tool(),p.database(),m);
+        try(var source=new Source();var ownGateway=new com.nori.ai.integration.web.AiGatewayRelay(properties)){
+            gateway.streaming=source;var identities=new com.nori.ai.integration.security.AiIdentityService(request->PhaseTwoFixtures.LOGGED_IN,properties);var ownTimers=new PhaseTwoFixtures.ManualTimers();
+            try(var own=new AiSseRelay(ownGateway,identities,ownTimers)){
+                var bytes=new java.io.ByteArrayOutputStream();var request=new MockHttpServletRequest("GET","/events");request.setAsyncSupported(true);
+                var response=new MockHttpServletResponse(){@Override public jakarta.servlet.ServletOutputStream getOutputStream(){return new jakarta.servlet.ServletOutputStream(){public boolean isReady(){return true;}public void setWriteListener(jakarta.servlet.WriteListener listener){}public void write(int value){bytes.write(value);}};}};
+                own.start(request,response,ownGateway.prepare(request,"/events",new byte[0],"fixture"),STREAM_IDENTITY,new com.nori.ai.integration.observability.AiRequestLog(properties));
+                assertThat(source.started.await(5,TimeUnit.SECONDS)).isTrue();await().untilAsserted(()->assertThat(bytes.toString(StandardCharsets.UTF_8)).contains(": connected\n\n"));ownTimers.tick();
+                await().untilAsserted(()->assertThat(bytes.toString(StandardCharsets.UTF_8)).contains(": keepalive\n\n"));String terminal="id: 2\nevent: job.completed\ndata: 정상 답변\n\n";source.send(terminal);
+                await().untilAsserted(()->assertThat(own.activeConnections()).isZero());assertThat(bytes.toString(StandardCharsets.UTF_8)).isEqualTo(": connected\n\n: keepalive\n\n"+terminal);assertThat(own.pendingTimers()).isZero();
+            }
+        }finally{gateway.streaming=null;}
+    }
+
+    @Test void initializationFailureBeforeFirstWriteReleasesActualReaderAndTimers() throws Exception {
+        var properties=PhaseTwoFixtures.keys(directory.resolve("initial-failure"),gateway.base(),BrowserCredential.HEADER,List.of("AI_READ","AI_REVIEW")).properties();
+        try(var source=new Source();var ownGateway=new com.nori.ai.integration.web.AiGatewayRelay(properties)){
+            gateway.streaming=source;var identities=new com.nori.ai.integration.security.AiIdentityService(request->PhaseTwoFixtures.LOGGED_IN,properties);
+            try(var own=new AiSseRelay(ownGateway,identities,new PhaseTwoFixtures.ManualTimers())){
+                var request=new MockHttpServletRequest("GET","/events");request.setAsyncSupported(true);
+                var response=new MockHttpServletResponse(){@Override public jakarta.servlet.ServletOutputStream getOutputStream(){return new jakarta.servlet.ServletOutputStream(){public boolean isReady(){return false;}public void setWriteListener(jakarta.servlet.WriteListener listener){throw new UnsupportedOperationException("fixture initialization");}public void write(int value){}};}};
+                own.start(request,response,ownGateway.prepare(request,"/events",new byte[0],"fixture"),STREAM_IDENTITY,new com.nori.ai.integration.observability.AiRequestLog(properties));
+                assertThat(source.started.await(5,TimeUnit.SECONDS)).isTrue();await().atMost(Duration.ofSeconds(5)).untilAsserted(()->assertThat(own.activeConnections()).isZero());assertThat(own.pendingTimers()).isZero();assertThat(response.getStatus()).isEqualTo(503);
+            }
+        }finally{gateway.streaming=null;}
+    }
+
+    @Test void oversizedUpstreamErrorBodyUsesBoundedStreamingAndClosesOnlyItsConnection() throws Exception {
+        var properties=PhaseTwoFixtures.keys(directory.resolve("large-error"),gateway.base(),BrowserCredential.HEADER,List.of("AI_READ","AI_REVIEW")).properties();
+        var sent=new CountDownLatch(1);var finished=new CountDownLatch(1);var writes=new java.util.concurrent.atomic.AtomicInteger();
+        gateway.streaming=exchange->{try(exchange){exchange.getResponseHeaders().add("Content-Type","application/json");exchange.sendResponseHeaders(503,0);sent.countDown();byte[] chunk="x".repeat(4096).getBytes(StandardCharsets.US_ASCII);for(int i=0;i<512;i++){exchange.getResponseBody().write(chunk);exchange.getResponseBody().flush();}}catch(IOException expectedDisconnect){/* 이 연결의 bounded 출력이 종료되면 원천 쓰기도 종료됩니다. */}finally{finished.countDown();}};
+        try(var ownGateway=new com.nori.ai.integration.web.AiGatewayRelay(properties)){
+            var identities=new com.nori.ai.integration.security.AiIdentityService(request->PhaseTwoFixtures.LOGGED_IN,properties);
+            try(var own=new AiSseRelay(ownGateway,identities,new PhaseTwoFixtures.ManualTimers())){
+                var request=new MockHttpServletRequest("GET","/events");request.setAsyncSupported(true);
+                var response=new MockHttpServletResponse(){@Override public jakarta.servlet.ServletOutputStream getOutputStream(){return new jakarta.servlet.ServletOutputStream(){public boolean isReady(){return false;}public void setWriteListener(jakarta.servlet.WriteListener listener){}public void write(int value){writes.incrementAndGet();}};}};
+                own.start(request,response,ownGateway.prepare(request,"/events",new byte[0],"fixture"),STREAM_IDENTITY,new com.nori.ai.integration.observability.AiRequestLog(properties));
+                assertThat(sent.await(5,TimeUnit.SECONDS)).isTrue();await().atMost(Duration.ofSeconds(5)).untilAsserted(()->assertThat(own.activeConnections()).isZero());
+                assertThat(response.getStatus()).isEqualTo(503);assertThat(writes.get()).isZero();assertThat(own.pendingTimers()).isZero();assertThat(finished.await(5,TimeUnit.SECONDS)).isTrue();
+            }
+        }finally{gateway.streaming=null;}
+    }
+
+    @Test void heldIdentityDatabaseDoesNotBlockCloseAndRetainsSlotUntilActualGuardExit() throws Exception {
+        var properties=AiResourceBudgetTest.budget(PhaseTwoFixtures.keys(directory.resolve("held-guard"),gateway.base(),BrowserCredential.HEADER,List.of("AI_READ","AI_REVIEW")).properties(),2,2,1,2);
+        var entered=new CountDownLatch(1);var release=new CountDownLatch(1);var observed=new AtomicReference<String>();var writes=new java.util.concurrent.atomic.AtomicInteger();var roles=new java.util.concurrent.atomic.AtomicInteger();
+        try(var source=new Source();var otherSource=new Source();var ownGateway=new com.nori.ai.integration.web.AiGatewayRelay(properties)){
+            gateway.streaming=exchange->{if(exchange.getRequestURI().getPath().contains("other"))otherSource.accept(exchange);else source.accept(exchange);};
+            var identities=new com.nori.ai.integration.security.AiIdentityService(request->{if("other".equals(request.getHeader("X-Fixture")))return PhaseTwoFixtures.LOGGED_IN;assertThat(request.isUserInRole("UNREGISTERED_ROLE")).isTrue();entered.countDown();for(;;){try{release.await();break;}catch(InterruptedException ignored){/* DB 종료가 아직 확인되지 않은 대조군입니다. */}}observed.set(request.getHeader("X-Fixture"));request.isUserInRole("UNREGISTERED_ROLE");return PhaseTwoFixtures.LOGGED_IN;},properties);
+            var ownTimers=new PhaseTwoFixtures.ManualTimers();
+            try(var own=new AiSseRelay(ownGateway,identities,ownTimers)){
+                var request=new MockHttpServletRequest("GET","/events"){@Override public boolean isUserInRole(String role){roles.incrementAndGet();return role.equals("UNREGISTERED_ROLE");}};request.setAsyncSupported(true);request.addHeader("X-Fixture","original");
+                var response=new MockHttpServletResponse(){@Override public jakarta.servlet.ServletOutputStream getOutputStream(){return new jakarta.servlet.ServletOutputStream(){public boolean isReady(){return false;}public void setWriteListener(jakarta.servlet.WriteListener listener){}public void write(int value){writes.incrementAndGet();}};}};
+                own.start(request,response,ownGateway.prepare(request,"/v1/analyses/job/events",new byte[0],"fixture"),STREAM_IDENTITY,new com.nori.ai.integration.observability.AiRequestLog(properties));
+                assertThat(source.started.await(5,TimeUnit.SECONDS)).isTrue();
+                var otherWrites=new java.util.concurrent.atomic.AtomicInteger();
+                var otherRequest=new MockHttpServletRequest("GET","/events");otherRequest.setAsyncSupported(true);otherRequest.addHeader("X-Fixture","other");
+                var otherResponse=new MockHttpServletResponse(){@Override public jakarta.servlet.ServletOutputStream getOutputStream(){return new jakarta.servlet.ServletOutputStream(){public boolean isReady(){return true;}public void setWriteListener(jakarta.servlet.WriteListener listener){}public void write(int value){otherWrites.incrementAndGet();}};}};
+                own.start(otherRequest,otherResponse,ownGateway.prepare(otherRequest,"/v1/analyses/other/events",new byte[0],"fixture"),STREAM_IDENTITY,new com.nori.ai.integration.observability.AiRequestLog(properties));
+                assertThat(otherSource.started.await(5,TimeUnit.SECONDS)).isTrue();await().untilAsserted(()->assertThat(otherWrites.get()).isGreaterThan(0));int before=otherWrites.get();
+                ownTimers.tick();assertThat(entered.await(5,TimeUnit.SECONDS)).isTrue();await().untilAsserted(()->assertThat(otherWrites.get()).isGreaterThan(before));
+                ownTimers.expire();request.removeHeader("X-Fixture");request.addHeader("X-Fixture","reused");
+                assertThat(own.pendingTimers()).isZero();await().atMost(Duration.ofSeconds(5)).untilAsserted(()->assertThat(own.activeConnections()).isEqualTo(1));assertThat(writes.get()).isZero();
+                release.countDown();await().atMost(Duration.ofSeconds(5)).untilAsserted(()->assertThat(own.activeConnections()).isZero());assertThat(observed.get()).isEqualTo("original");assertThat(roles.get()).isEqualTo(1);assertThat(writes.get()).isZero();
+            }finally{release.countDown();}
+        }finally{release.countDown();gateway.streaming=null;}
     }
 
     private static final class Source implements Consumer<HttpExchange>, AutoCloseable {

@@ -74,7 +74,7 @@ class AiInternalQueryTest {
         final AiIntegrationProperties properties;
         final MutableClock clock = new MutableClock();
         final AiDelegationCodec codec;
-        final AiToolDispatcher dispatcher = new AiToolDispatcher(clock);
+        final AiToolDispatcher dispatcher = new AiToolDispatcher(clock, 8, 0, java.time.Duration.ofSeconds(60));
         final AtomicInteger calls = new AtomicInteger();
         final AtomicReference<AiToolHandler> handler = new AtomicReference<>(call -> AiToolResultBoundaryTest.success());
         final AtomicReference<AiToolCall> input = new AtomicReference<>();
@@ -345,7 +345,7 @@ class AiInternalQueryTest {
                     Path.of(input.get("gateway").asString()), Path.of(input.get("key").asString()), List.of("AI_READ", "AI_REVIEW"), "AI_REVIEW",
                     List.of(new AiIntegrationProperties.Tool("example.read", List.of("AI_READ"))));
             var clock = new MutableClock(); var codec = new AiDelegationCodec(p, clock);
-            try (var dispatcher = new AiToolDispatcher(clock)) {
+            try (var dispatcher = new AiToolDispatcher(clock, 8, 0, java.time.Duration.ofSeconds(60))) {
                 var controller = new AiInternalQueryController(p, codec, dispatcher, new AiToolEnvelopeAssembler(), List.of(AiToolRegistration.of("example.read", call -> AiToolResultBoundaryTest.success())), clock);
                 var statuses = new ArrayList<Integer>();
                 var server = com.sun.net.httpserver.HttpServer.create(new java.net.InetSocketAddress("127.0.0.1", 0), 0);
@@ -385,6 +385,7 @@ class AiInternalQueryTest {
 
     @Configuration(proxyBeanMethods = false) @EnableAutoConfiguration
     static class Host {
+        @Bean org.springframework.beans.factory.SmartInitializingSingleton noDatabase(com.nori.ai.integration.config.AiRuntimeResources resources){return resources::verifyDatabaseNotUsed;}
         @Bean AiRequestIdentityResolver resolver() { return request -> { HOST_RESOLVES.incrementAndGet(); throw new IllegalStateException("호출 금지"); }; }
         @Bean AiToolRegistration registration() { return AiToolRegistration.of("example.read", call -> { HOST_HANDLES.incrementAndGet(); return AiToolResultBoundaryTest.success(); }); }
         @Bean @Order(Ordered.LOWEST_PRECEDENCE) SecurityFilterChain business(HttpSecurity http) throws Exception {
@@ -400,6 +401,7 @@ class AiInternalQueryTest {
             properties.put(prefix + "gateway-token-file", p.gatewayTokenFile().toString()); properties.put(prefix + "delegation-key-file", p.delegationKeyFile().toString());
             properties.put(prefix + "permission-codes[0]", "AI_READ"); properties.put(prefix + "permission-codes[1]", "AI_REVIEW"); properties.put(prefix + "review-permission", "AI_REVIEW");
             properties.put(prefix + "tools[0].id", "example.read"); properties.put(prefix + "tools[0].required-permissions[0]", "AI_READ");
+            properties.putAll(AiResourceBudgetTest.settings(AiResourceBudgetTest.defaults()));
             HOST_RESOLVES.set(0); HOST_HANDLES.set(0);
             try (var context = new SpringApplicationBuilder(Host.class).web(WebApplicationType.SERVLET).properties(properties).run(); var client = java.net.http.HttpClient.newHttpClient()) {
                 String base = "http://127.0.0.1:" + ((WebServerApplicationContext) context).getWebServer().getPort();

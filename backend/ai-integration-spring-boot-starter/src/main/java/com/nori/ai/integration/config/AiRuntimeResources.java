@@ -1,0 +1,104 @@
+package com.nori.ai.integration.config;
+
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
+import java.util.HexFormat;
+import java.util.Map;
+import java.util.TreeMap;
+import java.util.concurrent.atomic.AtomicBoolean;
+import tools.jackson.databind.json.JsonMapper;
+
+/** 전체 revision의 출처와 실제 자원 payload를 구별하여 준비 및 drain을 관측합니다. */
+public final class AiRuntimeResources implements org.springframework.context.SmartLifecycle {
+    private static final JsonMapper JSON = JsonMapper.builder().build();
+    private final AiIntegrationProperties properties;
+    private volatile AiIntegrationProperties.Runtime metadata;
+    private final AtomicBoolean draining = new AtomicBoolean();
+    private volatile boolean databaseVerified;
+    private final java.util.List<java.util.function.BooleanSupplier> occupants=new java.util.concurrent.CopyOnWriteArrayList<>();
+    private final java.util.List<Runnable> stopAccepting=new java.util.concurrent.CopyOnWriteArrayList<>();
+    private volatile boolean running=true;
+    public AiRuntimeResources(AiIntegrationProperties properties) {
+        this.properties = properties;
+        validate(properties);
+        metadata = properties.runtime();
+        databaseVerified = properties.tools().isEmpty();
+    }
+    public AiIntegrationProperties properties() { return properties; }
+    public boolean ready() { return metadata != null && databaseVerified && !draining.get(); }
+    public boolean draining() { return draining.get(); }
+    public void registerDrain(java.util.function.BooleanSupplier drained,Runnable stop) { occupants.add(drained);stopAccepting.add(stop); }
+    public synchronized void beginDrain() { if(draining.compareAndSet(false,true))stopAccepting.forEach(Runnable::run); }
+    public boolean drained(){return occupants.stream().allMatch(java.util.function.BooleanSupplier::getAsBoolean);}
+    @Override public void start(){running=true;}
+    @Override public boolean isRunning(){return running;}
+    @Override public int getPhase(){return Integer.MAX_VALUE-100;}
+    @Override public void stop(){beginDrain();if(drained())running=false;}
+    @Override public void stop(Runnable callback){beginDrain();Thread.ofVirtual().name("nori-ai-drain").start(()->{try{while(!drained())Thread.sleep(50);running=false;callback.run();}catch(InterruptedException interrupted){Thread.currentThread().interrupt();}});}
+    /** DB를 전혀 사용하지 않는 소비 앱이 실제 handler 경로를 확인한 뒤 명시합니다. TC는 실제 DataSource 검증을 사용합니다. */
+    public void verifyDatabaseNotUsed(){databaseVerified=true;}
+    public synchronized void verifyDatabase(int maximum, int minimumIdle) {
+        databaseVerified = maximum == properties.database().maximumPoolSize()
+                && minimumIdle == properties.database().minimumIdle();
+        if (!databaseVerified) throw new IllegalStateException("AI 업무 DB의 실제 풀 예산이 파생 설정과 다릅니다.");
+    }
+    /** payload가 같을 때만 출처를 갱신하며 기존 client/handler를 재생성하지 않습니다. */
+    public synchronized void reloadMetadata(AiIntegrationProperties.Runtime next) {
+        validateMetadata(next);
+        if (!next.relayPayloadSha256().equals(metadata.relayPayloadSha256()))
+            throw new IllegalArgumentException("AI 자원 payload 변경에는 실제 자원 적용과 drain이 필요합니다.");
+        metadata = next;
+    }
+    /** ConfigMap 원자 교체 후 전체 파일을 다시 읽고 같은 자원 payload의 출처만 갱신합니다. */
+    public synchronized void reloadMetadata(java.nio.file.Path source) throws java.io.IOException {
+        if(java.nio.file.Files.size(source)>1024*1024)throw new IllegalArgumentException("AI 파생 설정 파일 상한 초과");
+        var options=new org.yaml.snakeyaml.LoaderOptions();options.setAllowDuplicateKeys(false);options.setMaxAliasesForCollections(0);
+        Object document=new org.yaml.snakeyaml.Yaml(new org.yaml.snakeyaml.constructor.SafeConstructor(options)).load(java.nio.file.Files.readString(source));
+        var root=map(document);var nori=map(root.get("nori"));var ai=map(nori.get("ai"));var integration=map(ai.get("integration"));
+        var actual=new java.util.LinkedHashMap<String,Object>();for(String key:java.util.List.of("sse","rpc","tool","database"))actual.put(key,integration.get(key));
+        if(!JSON.writeValueAsString(ordered(payload(properties))).equals(JSON.writeValueAsString(ordered(actual))))
+            throw new IllegalArgumentException("AI 실제 자원 payload와 metadata 파일이 다릅니다.");
+        reloadMetadata(JSON.convertValue(integration.get("runtime"),AiIntegrationProperties.Runtime.class));
+    }
+    private static Map<?,?> map(Object value){if(value instanceof Map<?,?> map)return map;throw new IllegalArgumentException("AI 파생 설정 객체 오류");}
+    public Map<String,Object> applied() {
+        var current=metadata;
+        return Map.of("configRevision", current.configRevision(), "normalizedSha256", current.normalizedSha256(),
+                "relayPayloadSha256", current.relayPayloadSha256(), "peakEvidenceSha256", current.peakEvidenceSha256(),
+                "ready", ready(), "draining", draining(), "databaseVerified", databaseVerified, "payload", payload(properties));
+    }
+    public static Map<String,Object> payload(AiIntegrationProperties p) {
+        return Map.of("sse", Map.of("maxConnections",p.sse().maxConnections(),"bufferBytesPerConnection",p.sse().bufferBytesPerConnection(),"lifetime",p.sse().lifetime().toString()),
+                "rpc",Map.of("maxConnections",p.rpc().maxConnections(),"bufferBytesPerConnection",p.rpc().bufferBytesPerConnection()),
+                "tool",Map.of("maxConcurrent",p.tool().maxConcurrent(),"maxQueued",p.tool().maxQueued(),"queueWaitLimit",p.tool().queueWaitLimit().toString()),
+                "database",Map.of("maximumPoolSize",p.database().maximumPoolSize(),"minimumIdle",p.database().minimumIdle()));
+    }
+    public static String payloadHash(AiIntegrationProperties p) {
+        try { return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(JSON.writeValueAsString(ordered(payload(p))).getBytes(StandardCharsets.UTF_8))); }
+        catch (NoSuchAlgorithmException impossible) { throw new IllegalStateException(impossible); }
+    }
+    private static Object ordered(Object value) {
+        if (value instanceof Map<?,?> map) { var sorted = new TreeMap<String,Object>(); map.forEach((k,v)->sorted.put(k.toString(),ordered(v))); return sorted; }
+        return value;
+    }
+    public static void validate(AiIntegrationProperties p) {
+        if (p.sse()==null || p.rpc()==null || p.tool()==null || p.database()==null) throw new IllegalStateException("AI 파생 자원 설정이 필요합니다.");
+        if(p.sse().maxConnections()<1 || p.rpc().maxConnections()<1 || p.sse().bufferBytesPerConnection()<1 || p.rpc().bufferBytesPerConnection()<1
+                || p.sse().lifetime()==null || p.sse().lifetime().isNegative() || p.sse().lifetime().isZero() || p.sse().lifetime().toMillis()<1
+                || p.tool().maxConcurrent()<1 || p.tool().maxQueued()<0 || p.tool().queueWaitLimit()==null
+                || p.tool().queueWaitLimit().isZero() || p.tool().queueWaitLimit().isNegative()
+                || p.database().maximumPoolSize()<1 || p.database().minimumIdle()<0 || p.database().minimumIdle()>p.database().maximumPoolSize())
+            throw new IllegalStateException("AI 파생 자원 예산이 유효하지 않습니다.");
+        Math.addExact(p.tool().maxConcurrent(),p.tool().maxQueued());
+        Math.multiplyExact((long)p.sse().maxConnections(),p.sse().bufferBytesPerConnection());
+        p.sse().lifetime().toNanos(); p.tool().queueWaitLimit().toNanos();
+        validateMetadata(p.runtime());
+        if(!payloadHash(p).equals(p.runtime().relayPayloadSha256())) throw new IllegalStateException("AI 파생 자원 payload 지문이 다릅니다.");
+    }
+    private static void validateMetadata(AiIntegrationProperties.Runtime m) {
+        if(m==null || !digest(m.configRevision()) || !digest(m.normalizedSha256()) || !digest(m.relayPayloadSha256()) || !digest(m.peakEvidenceSha256())
+                || !m.activationRequiresFreshRuntimeVerification()) throw new IllegalStateException("AI 파생 설정 출처가 유효하지 않습니다.");
+    }
+    private static boolean digest(String value) { return value!=null && value.matches("[0-9a-f]{64}"); }
+}

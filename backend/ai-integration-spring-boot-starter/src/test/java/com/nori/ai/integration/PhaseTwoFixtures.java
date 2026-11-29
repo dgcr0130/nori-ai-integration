@@ -83,9 +83,9 @@ final class PhaseTwoFixtures {
         Files.writeString(directory.resolve("delegation"), Base64.getUrlEncoder().withoutPadding().encodeToString(hmac));
         Files.writeString(directory.resolve("actor"), JSON.writeValueAsString(Map.of("kty", "EC", "crv", "P-256", "alg", "ES256",
                 "kid", "fixture", "x", encode(pub.getW().getAffineX()), "y", encode(pub.getW().getAffineY()), "d", encode(priv.getS()))));
-        return new Keys(new AiIntegrationProperties(true, mode, "Example_1", "example-backend", base,
+        return new Keys(AiResourceBudgetTest.budget(new AiIntegrationProperties(true, mode, "Example_1", "example-backend", base,
                 directory.resolve("service"), directory.resolve("actor"), null, directory.resolve("delegation"), permissions,
-                permissions.getFirst(), List.of()), pair);
+                permissions.getFirst(), List.of()), 35, 25, 2, 98), pair);
     }
     private static String encode(BigInteger value) {
         byte[] input = value.toByteArray();
@@ -265,6 +265,7 @@ final class PhaseTwoFixtures {
             inputs.put(prefix + "delegation-key-file", properties.delegationKeyFile().toString());
             for (int index = 0; index < properties.permissionCodes().size(); index++) inputs.put(prefix + "permission-codes[" + index + "]", properties.permissionCodes().get(index));
             inputs.put(prefix + "review-permission", "AI_REVIEW");
+            inputs.putAll(AiResourceBudgetTest.settings(properties));
             context = new SpringApplicationBuilder(Host.class).web(WebApplicationType.SERVLET).properties(inputs).run();
             base = "http://127.0.0.1:" + ((WebServerApplicationContext) context).getWebServer().getPort();
         }

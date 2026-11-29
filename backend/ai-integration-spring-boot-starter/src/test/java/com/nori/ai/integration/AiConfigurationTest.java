@@ -99,6 +99,7 @@ class AiConfigurationTest {
         valid.put(PREFIX + "permission-codes[0]", "AI_READ");
         valid.put(PREFIX + "permission-codes[1]", "AI_REVIEW");
         valid.put(PREFIX + "review-permission", "AI_REVIEW");
+        valid.putAll(AiResourceBudgetTest.settings(AiResourceBudgetTest.defaults()));
     }
 
     @AfterAll
