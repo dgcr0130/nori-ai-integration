@@ -32,13 +32,14 @@ GitLab Maven 프로젝트 번호는 **51**입니다. 기존 Nori 공통 settings
 | tools | 기본 `[]`. 항목은 `id`·`required-permissions`만 허용. id는 `[A-Za-z0-9_.-]{1,128}`, 유일해야 함. required-permissions는 중복 없이 permission-codes에 포함된 코드 배열(빈 배열 허용) |
 | sse | 정본 파생 `maxConnections`·`bufferBytesPerConnection`·`lifetime`. 양의 값이며 일반 API 풀과 분리 |
 | rpc | 정본 파생 `maxConnections`·`bufferBytesPerConnection`. 별도 대기열 없이 수용 정원을 초과하면 기존 503 |
-| tool | 정본 파생 `maxConcurrent`·`maxQueued`·`queueWaitLimit`. 실행은 양수, 대기는 0 이상, 대기 상한은 양의 기간 |
+| tool | 정본 파생 `maxConcurrent`·`maxQueued`·`queueWaitLimit`·`requestBytesPerConnection`·`responseBytesPerExecution`. 실행은 양수, 대기는 0 이상이며 원래 기한을 늘리지 않음 |
+| control | 정본 파생 `protocolVersion`·`queryProtocolVersion`·`maxConnections`·`bufferBytesPerConnection`·`reservedBytesPerConnection`·`metadataBytesPerCall`·`requestTimeoutMillis`. 일반 RPC/SSE와 별도인 유한 실행 제어 자원 |
 | database | 정본 파생 `maximumPoolSize`·`minimumIdle`. 실제 단일 DataSource의 값과 일치해야 업무 준비 가능 |
 | runtime | 정본 파생 `configRevision`·`normalizedSha256`·`relayPayloadSha256`·`peakEvidenceSha256`·`activationRequiresFreshRuntimeVerification` 및 제한 revision의 `limit` 출처 |
 
 운영 용량은 Gateway 정본에서 생성한 `relay.yaml`을 기존 앱 설정과 함께 import합니다. 숫자를 각 시스템에 다시 입력하지 않습니다. `AiRuntimeResources`는 실제 적용 payload 지문과 DB 예산을 검증하고 `ready`·`draining`·실제 drain 상태를 제공합니다. 전체 revision의 출처만 바뀐 파일은 `reloadMetadata(Path)`로 읽어 같은 payload임을 대조한 뒤 풀을 재생성하지 않고 적용 정보를 갱신합니다. 파일 감지·TC 준비/보호 info·실제 배포 ACK는 소비 앱과 배포 경로가 연결합니다. 누락·불일치 상태에서는 중계와 업무 처리를 열지 않습니다.
 
-SSE는 읽기와 인증 재확인 작업이 실제 끝나고 출력 연결이 닫혀야 자리를 반환합니다. 신규 차단 뒤 업무 queue/handler·HTTP 연결이 모두 drain되어야 풀을 닫습니다. 처리기가 취소를 무시하면 실제 종료까지 점유를 보존하며 늦은 응답을 버립니다. 소켓 종료는 원격 handler 종료 증거가 아닙니다. 서버가 관측한 대기 중 interrupt/만료는 handler를 시작하지 않으며 Gateway가 전송한 deadline과 기존 위임 만료를 연장하지 않습니다.
+SSE는 읽기와 인증 재확인 작업이 실제 끝나고 출력 연결이 닫혀야 자리를 반환합니다. 신규 차단 뒤 업무 queue/handler·HTTP 연결이 모두 drain되어야 풀을 닫습니다. 처리기가 취소를 무시하면 실제 종료까지 점유를 보존하며 늦은 응답을 버립니다. 소켓 종료는 원격 handler 종료 증거가 아닙니다. 내부 업무 조회는 호환 version2와 Gateway의 인증된 호출별 제어를 함께 적용합니다. 실제 dequeue/출력 예약 뒤 START를 확인하며 취소가 먼저 확정되거나 제어 판정이 불확실하면 handler를 시작하지 않습니다. I가 HMAC 검증한 위임 만료와 body deadline의 최솟값은 제어 허용도 줄이는 방향으로만 전달합니다. 같은 Job의 형제 호출·다른 TC replica·늦은 최초 도착도 기존 Job/attempt/본문/자격에 결속합니다. 공개 취소204·메타 삭제·소켓 종료는 실제 handler 종료 증거가 아닙니다.
 
 네 자격 파일의 대응은 다음과 같습니다. 파일 본문·키·자격은 소스·문서·로그에 넣지 않습니다.
 
@@ -93,6 +94,9 @@ AiToolRegistration recordRead() {
 예제의 자원 값과 출처 지문은 로컬 계약 시험 fixture이며 운영 peak/DB 예산의 승인 근거가 아닙니다. 예제 handler는 DB를 사용하지 않음을 앱이 명시하고, 실제 TC는 DataSource의 적용 예산 검증을 사용합니다.
 
 Java 소비 시험은 실행 때 가짜 자격을 만들고 로컬 HTTP Gateway 대역의 서비스 Bearer·ES256 검증 및 내부 처리기 호출을 확인한 뒤 자원·자격을 정리합니다. 운영 자격은 사용하지 않습니다.
+
+
+최초 적용은 구·신 내부 protocol 혼용을 허용하지 않습니다. 기존 작업의 drain과 모든 TC의 실제 protocol/payload 로드 확인 뒤 Gateway의 새 업무 경로를 활성화합니다. 정상 인증·입력 검증 뒤의 내부 조회 연결은 c+q로 제한하고 Servlet 비동기 출력이 실제 완료될 때까지 예약을 유지합니다. 인증 실패401 우선과 제한된 오류 외피는 보존합니다. 본문 읽기 전의 Servlet/LB 입력 timeout과 호스트 전체 thread/connection 예산은 소비 앱에서 확인해야 하며, 공통 jar의 정상 조회 예약만으로 확인됐다고 보지 않습니다.
 
 ## 2. front: 스크립트와 태그 하나
 

@@ -56,7 +56,7 @@ public final class AiRuntimeResources implements org.springframework.context.Sma
         var options=new org.yaml.snakeyaml.LoaderOptions();options.setAllowDuplicateKeys(false);options.setMaxAliasesForCollections(0);
         Object document=new org.yaml.snakeyaml.Yaml(new org.yaml.snakeyaml.constructor.SafeConstructor(options)).load(java.nio.file.Files.readString(source));
         var root=map(document);var nori=map(root.get("nori"));var ai=map(nori.get("ai"));var integration=map(ai.get("integration"));
-        var actual=new java.util.LinkedHashMap<String,Object>();for(String key:java.util.List.of("sse","rpc","tool","database"))actual.put(key,integration.get(key));
+        var actual=new java.util.LinkedHashMap<String,Object>();for(String key:java.util.List.of("sse","rpc","tool","database","control"))actual.put(key,integration.get(key));
         if(!JSON.writeValueAsString(ordered(payload(properties))).equals(JSON.writeValueAsString(ordered(actual))))
             throw new IllegalArgumentException("AI 실제 자원 payload와 metadata 파일이 다릅니다.");
         reloadMetadata(JSON.convertValue(integration.get("runtime"),AiIntegrationProperties.Runtime.class));
@@ -71,7 +71,8 @@ public final class AiRuntimeResources implements org.springframework.context.Sma
     public static Map<String,Object> payload(AiIntegrationProperties p) {
         return Map.of("sse", Map.of("maxConnections",p.sse().maxConnections(),"bufferBytesPerConnection",p.sse().bufferBytesPerConnection(),"lifetime",p.sse().lifetime().toString()),
                 "rpc",Map.of("maxConnections",p.rpc().maxConnections(),"bufferBytesPerConnection",p.rpc().bufferBytesPerConnection()),
-                "tool",Map.of("maxConcurrent",p.tool().maxConcurrent(),"maxQueued",p.tool().maxQueued(),"queueWaitLimit",p.tool().queueWaitLimit().toString()),
+                "tool",Map.of("maxConcurrent",p.tool().maxConcurrent(),"maxQueued",p.tool().maxQueued(),"queueWaitLimit",p.tool().queueWaitLimit().toString(),"requestBytesPerConnection",p.tool().requestBytesPerConnection(),"responseBytesPerExecution",p.tool().responseBytesPerExecution()),
+                "control",Map.of("protocolVersion",p.control().protocolVersion(),"queryProtocolVersion",p.control().queryProtocolVersion(),"reservedBytesPerConnection",p.control().reservedBytesPerConnection(),"maxConnections",p.control().maxConnections(),"bufferBytesPerConnection",p.control().bufferBytesPerConnection(),"metadataBytesPerCall",p.control().metadataBytesPerCall(),"requestTimeoutMillis",p.control().requestTimeoutMillis()),
                 "database",Map.of("maximumPoolSize",p.database().maximumPoolSize(),"minimumIdle",p.database().minimumIdle()));
     }
     public static String payloadHash(AiIntegrationProperties p) {
@@ -83,13 +84,14 @@ public final class AiRuntimeResources implements org.springframework.context.Sma
         return value;
     }
     public static void validate(AiIntegrationProperties p) {
-        if (p.sse()==null || p.rpc()==null || p.tool()==null || p.database()==null) throw new IllegalStateException("AI 파생 자원 설정이 필요합니다.");
+        if (p.sse()==null || p.rpc()==null || p.tool()==null || p.database()==null || p.control()==null) throw new IllegalStateException("AI 파생 자원 설정이 필요합니다.");
         if(p.sse().maxConnections()<1 || p.rpc().maxConnections()<1 || p.sse().bufferBytesPerConnection()<1 || p.rpc().bufferBytesPerConnection()<1
                 || p.sse().lifetime()==null || p.sse().lifetime().isNegative() || p.sse().lifetime().isZero() || p.sse().lifetime().toMillis()<1
                 || p.tool().maxConcurrent()<1 || p.tool().maxQueued()<0 || p.tool().queueWaitLimit()==null
                 || p.tool().queueWaitLimit().isZero() || p.tool().queueWaitLimit().isNegative()
                 || p.database().maximumPoolSize()<1 || p.database().minimumIdle()<0 || p.database().minimumIdle()>p.database().maximumPoolSize())
             throw new IllegalStateException("AI 파생 자원 예산이 유효하지 않습니다.");
+        if(p.control().protocolVersion()!=1 || p.control().queryProtocolVersion()!=2 || p.control().reservedBytesPerConnection()!=3*p.control().bufferBytesPerConnection()+16384 || p.control().maxConnections()!=1 || p.control().bufferBytesPerConnection()<512 || p.control().bufferBytesPerConnection()>65536 || p.control().metadataBytesPerCall()!=4096 || p.control().requestTimeoutMillis()!=Math.max(1,Math.min(2000,p.tool().queueWaitLimit().toMillis())) || p.tool().requestBytesPerConnection()!=65536 || p.tool().responseBytesPerExecution()!=1048576)throw new IllegalStateException("AI 업무 제어 protocol/유한 payload 예산이 다릅니다.");
         Math.addExact(p.tool().maxConcurrent(),p.tool().maxQueued());
         Math.multiplyExact((long)p.sse().maxConnections(),p.sse().bufferBytesPerConnection());
         p.sse().lifetime().toNanos(); p.tool().queueWaitLimit().toNanos();

@@ -1,3 +1,4 @@
+import java.security.MessageDigest
 import org.gradle.api.credentials.HttpHeaderCredentials
 import org.gradle.authentication.http.HttpHeaderAuthentication
 
@@ -91,6 +92,16 @@ tasks.test {
     systemProperty("ai.integration.jar", tasks.jar.flatMap { it.archiveFile }.get().asFile.absolutePath)
     systemProperty("ai.integration.front", frontDirectory.asFile.absolutePath)
     systemProperty("ai.integration.test.classpath", sourceSets.test.get().runtimeClasspath.asPath)
+    providers.gradleProperty("pairedGatewayClasspathFile").orNull?.let { file ->
+        inputs.file(file)
+        systemProperty("aigw.paired.classpathFile", file)
+        systemProperty("aigw.paired.root", rootProject.file("../nori-ai-gateway").absolutePath)
+        systemProperty("aigw.paired.pgImage", providers.environmentVariable("AIGW_PG_TEST_IMAGE").get())
+        val bootstrap = rootProject.file("../nori-ai-gateway/operations/postgres/bootstrap.sql")
+        inputs.file(bootstrap)
+        systemProperty("aigw.paired.pgBootstrapSha256", MessageDigest.getInstance("SHA-256").digest(bootstrap.readBytes()).joinToString("") { "%02x".format(it) })
+        outputs.upToDateWhen { false }
+    }
     testLogging { events("passed", "skipped", "failed") }
 }
 

@@ -79,7 +79,24 @@ abstract class ConsumerContract {
         var base = new AtomicReference<String>();
         var failures = new CopyOnWriteArrayList<Throwable>();
         var requests = new CopyOnWriteArrayList<String>();
+        var callId=new AtomicReference<String>();var ticket=new AtomicReference<String>();var bodyHash=new AtomicReference<String>();
+        var callEnd=new AtomicReference<Instant>();var claim=new AtomicReference<String>();var grant=new AtomicReference<Instant>();
         try (var callback = HttpClient.newHttpClient()) {
+            server.createContext("/internal/ai/v1/calls/control",exchange->{
+                try(exchange){
+                    assertThat(exchange.getRequestHeaders().getFirst("Authorization").equals("Bearer "+gatewayToken)).isTrue();
+                    var control=JSON.readTree(exchange.getRequestBody().readNBytes(65537));assertThat(control.path("version").asString()).isEqualTo("1");assertThat(control.path("systemId").asString()).isEqualTo(systemId());
+                    var decisions=new java.util.ArrayList<Map<String,Object>>();
+                    for(var probe:control.path("calls")){
+                        assertThat(probe.path("id").asString().equals(callId.get())).isTrue();assertThat(probe.path("ticket").asString().equals(ticket.get())).isTrue();assertThat(probe.path("bodySha256").asString().equals(bodyHash.get())).isTrue();
+                        Instant end=Instant.parse(probe.path("deadline").asString());assertThat(end).isBeforeOrEqualTo(callEnd.get());String current=probe.path("claim").asString();String state="WAITING";
+                        if(probe.path("start").asBoolean())claim.compareAndSet(null,current);
+                        if(claim.get()!=null){state=claim.get().equals(current)?"STARTED":"SOURCE_UNAVAILABLE";if(state.equals("STARTED"))grant.compareAndSet(null,end);}
+                        var decision=new java.util.LinkedHashMap<String,Object>();decision.put("id",callId.get());decision.put("state",state);decision.put("validUntil",state.equals("STARTED")?grant.get().toString():null);decisions.add(decision);
+                    }
+                    byte[] response=JSON.writeValueAsBytes(Map.of("version","1","requestId",control.path("requestId").asString(),"decisions",decisions));exchange.getResponseHeaders().set("Content-Type","application/json");exchange.sendResponseHeaders(200,response.length);exchange.getResponseBody().write(response);
+                }catch(Exception|AssertionError failure){failures.add(failure);}
+            });
             server.createContext("/v1/query", exchange -> {
                 try (exchange) {
                     assertThat(exchange.getRequestMethod()).isEqualTo("POST");
@@ -104,18 +121,20 @@ abstract class ConsumerContract {
                     assertThat(claims.get("dlg").asString()).hasSize(119);
                     requests.add(new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8));
                     String job = UUID.randomUUID().toString();
-                    var body = JSON.createObjectNode().put("version", "1").put("systemId", systemId()).put("jobId", job)
+                    var body = JSON.createObjectNode().put("version", "2").put("systemId", systemId()).put("jobId", job)
                             .put("toolId", "demo.record.read").put("subject", claims.get("sub").asString())
                             .put("delegationId", claims.get("dlg").asString()).put("permissionDigest", claims.get("pdg").asString())
                             .put("deadline", Instant.now().plusSeconds(10).toString());
                     body.putObject("arguments"); body.putArray("targets");
+                    byte[] requestBody=JSON.writeValueAsBytes(body);callId.set(UUID.randomUUID().toString());ticket.set(Base64.getUrlEncoder().withoutPadding().encodeToString(new byte[32]));bodyHash.set(java.util.HexFormat.of().formatHex(java.security.MessageDigest.getInstance("SHA-256").digest(requestBody)));callEnd.set(Instant.parse(body.path("deadline").asString()));
                     var result = callback.send(HttpRequest.newBuilder(URI.create(base.get() + "/internal/ai/v1/query"))
-                            .header("Authorization", "Bearer " + gatewayToken).header("Content-Type", "application/json")
+                            .header("X-AI-Call-Id",callId.get()).header("X-AI-Call-Ticket",ticket.get()).header("Authorization", "Bearer " + gatewayToken).header("Content-Type", "application/json")
                             .header("X-Request-Id", job).header("X-Actor-Subject", "reader_1")
                             .header("X-Delegation-Id", claims.get("dlg").asString())
-                            .POST(HttpRequest.BodyPublishers.ofByteArray(JSON.writeValueAsBytes(body))).build(), HttpResponse.BodyHandlers.ofByteArray());
+                            .POST(HttpRequest.BodyPublishers.ofByteArray(requestBody)).build(), HttpResponse.BodyHandlers.ofByteArray());
                     assertThat(result.statusCode()).isEqualTo(200);
                     var envelope = JSON.readTree(result.body());
+                    assertThat(envelope.path("version").asString()).isEqualTo("2");
                     assertThat(envelope.get("status").asString()).isEqualTo("SUCCESS");
                     assertThat(envelope.get("data").get("items").get(0).get("values").get("recordId").asString()).isEqualTo("1");
                     byte[] accepted = JSON.writeValueAsBytes(Map.of("jobId", job, "conversationId", "conversation_1", "messageId", "message_1", "queuePosition", 1));

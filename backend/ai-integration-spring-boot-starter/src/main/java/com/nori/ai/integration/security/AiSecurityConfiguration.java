@@ -10,6 +10,8 @@ import com.nori.ai.integration.web.AiGatewayRelay;
 import com.nori.ai.integration.web.AiSseRelay;
 import com.nori.ai.integration.web.AiInternalQueryController;
 import com.nori.ai.integration.tool.AiToolDispatcher;
+import com.nori.ai.integration.tool.AiCallControl;
+import com.nori.ai.integration.web.AiInternalResponseWriter;
 import com.nori.ai.integration.tool.AiToolEnvelopeAssembler;
 import jakarta.servlet.Filter;
 import jakarta.servlet.http.HttpServletRequest;
@@ -57,10 +59,12 @@ public class AiSecurityConfiguration {
     }
     @Bean AiRuntimeResources aiRuntimeResources(AiIntegrationProperties properties) { return new AiRuntimeResources(properties); }
     @Bean AiToolDispatcher aiToolDispatcher(AiRuntimeResources resources) { return new AiToolDispatcher(Clock.systemUTC(), resources); }
+    @Bean AiCallControl aiCallControl(AiIntegrationProperties properties,AiRuntimeResources resources){return new AiCallControl(properties,resources,Clock.systemUTC());}
+    @Bean AiInternalResponseWriter aiInternalResponseWriter(AiRuntimeResources resources){return new AiInternalResponseWriter(resources,Clock.systemUTC());}
     @Bean AiToolEnvelopeAssembler aiToolEnvelopeAssembler() { return new AiToolEnvelopeAssembler(); }
     @Bean AiInternalQueryController aiInternalQueryController(AiIntegrationProperties properties, AiDelegationCodec codec,
-            AiToolDispatcher dispatcher, AiToolEnvelopeAssembler assembler, List<AiToolRegistration> registrations) {
-        return new AiInternalQueryController(properties, codec, dispatcher, assembler, registrations, Clock.systemUTC());
+            AiToolDispatcher dispatcher, AiToolEnvelopeAssembler assembler, List<AiToolRegistration> registrations,AiCallControl control,AiInternalResponseWriter responses) {
+        return new AiInternalQueryController(properties, codec, dispatcher, assembler, registrations, Clock.systemUTC(),control,responses);
     }
 
     @Bean

@@ -7,6 +7,7 @@ import com.nori.ai.integration.observability.AiRequestLog;
 import com.nori.ai.integration.security.AiDelegationCodec;
 import com.nori.ai.integration.security.AiIdentityService.Failure;
 import com.nori.ai.integration.tool.AiToolDispatcher;
+import com.nori.ai.integration.tool.AiCallControl;
 import com.nori.ai.integration.tool.AiToolEnvelopeAssembler;
 import com.nori.ai.integration.tool.AiToolEnvelopeAssembler.Identity;
 import jakarta.servlet.http.HttpServletRequest;
@@ -51,9 +52,17 @@ public final class AiInternalQueryController {
     private final Map<String, AiToolRegistration> handlers;
     private final Clock clock;
     private final byte[] tokenHash;
+    private final String gatewayCredential;
+    private final AiCallControl control;
+    private final AiInternalResponseWriter responses;
 
     public AiInternalQueryController(AiIntegrationProperties properties, AiDelegationCodec codec,
             AiToolDispatcher dispatcher, AiToolEnvelopeAssembler assembler, List<AiToolRegistration> handlers, Clock clock) {
+        this(properties,codec,dispatcher,assembler,handlers,clock,null,null);
+    }
+    public AiInternalQueryController(AiIntegrationProperties properties,AiDelegationCodec codec,AiToolDispatcher dispatcher,
+            AiToolEnvelopeAssembler assembler,List<AiToolRegistration> handlers,Clock clock,AiCallControl control,AiInternalResponseWriter responses){
+        this.control=control;this.responses=responses;
         this.properties = properties; this.codec = codec; this.dispatcher = dispatcher; this.assembler = assembler; this.clock = clock;
         var registered = new LinkedHashMap<String, AiToolRegistration>();
         handlers.forEach(handler -> {
@@ -61,8 +70,8 @@ public final class AiInternalQueryController {
         });
         this.handlers = Map.copyOf(registered);
         try {
-            tokenHash = properties.gatewayTokenFile() == null ? null
-                    : hash(Files.readString(properties.gatewayTokenFile(), StandardCharsets.UTF_8).strip());
+            gatewayCredential=properties.gatewayTokenFile()==null?null:Files.readString(properties.gatewayTokenFile(),StandardCharsets.UTF_8).strip();
+            tokenHash=gatewayCredential==null?null:hash(gatewayCredential);
         } catch (IOException failure) { throw new IllegalStateException("AI 내부 서비스 자격을 읽을 수 없습니다."); }
     }
 
@@ -72,7 +81,11 @@ public final class AiInternalQueryController {
         var log = new AiRequestLog(properties);
         response.setHeader("X-Request-Id", log.requestId());
         response.setHeader("Cache-Control", "no-store");
+        response.setHeader("Connection","close");
         log.internal("delegate", null, null, null, null);
+        AiInternalResponseWriter.Reservation reservation=null;
+        AiCallControl.Handle callControl=null;
+        try{
         // 인증을 먼저 확정하며 본문은 식별값 복원에도 같은 상한으로만 읽는다.
         boolean authenticated = authenticated(request);
         byte[] bytes = request.getInputStream().readNBytes(MAX_REQUEST_BYTES + 1);
@@ -82,7 +95,7 @@ public final class AiInternalQueryController {
         try {
             if (!authenticated) throw new Failure(401, "SERVICE_AUTH_INVALID", "delegate");
             validateBody(request, bytes, body);
-            if (!body.get("version").asString().equals("1")) throw input();
+            if (!body.get("version").asString().equals(control==null?"1":Integer.toString(properties.control().queryProtocolVersion()))) throw input();
             if (!body.get("systemId").asString().equals(properties.systemId())) throw denied();
             equalHeader(request, "X-Request-Id", body.get("jobId").asString());
             equalHeader(request, "X-Actor-Subject", body.get("subject").asString());
@@ -101,22 +114,44 @@ public final class AiInternalQueryController {
             Instant end = deadline.isBefore(delegation.expiresAt()) ? deadline : delegation.expiresAt();
             if (!clock.instant().isBefore(end)) throw new Failure(504, "TIMEOUT", "delegate");
             Map<String, Object> arguments = object(body.get("arguments"));
-            var completed = dispatcher.execute(handler.handler(), end, observed -> {
-                observedAt.set(observed);
-                return new AiToolCall(properties.systemId(), id.jobId(), toolId, body.get("subject").asString(),
-                        delegation.permissions(), arguments, targets, end, observed);
-            });
-            try { result = assembler.assemble(id, completed.observedAt(), completed.result()); }
-            catch (AiToolEnvelopeAssembler.InvalidResult | JacksonException invalid) { throw new Failure(503, "SOURCE_UNAVAILABLE", "relay"); }
-            if (!clock.instant().isBefore(end)) throw new Failure(504, "TIMEOUT", "handler");
-            log.internal("relay", result.http(), result.code(), id.jobId(), id.toolId());
-        } catch (Failure failure) {
-            log.internal(failure.stage(), failure.status(), failure.code(), id.jobId(),
-                    id.toolId() != null && handlers.containsKey(id.toolId()) ? id.toolId() : null);
-            result = assembler.failure(id, observedAt.get(), failure.status(), failure.code());
+            // 인증·입력/위임의 기존 오류 우선순위를 보존한 뒤 정상 조회의 연결 자리를 확보합니다.
+            if(responses!=null)reservation=responses.reserve(request);
+            if(control!=null)callControl=control.register(singleHeader(request,"X-AI-Call-Id"),singleHeader(request,"X-AI-Call-Ticket"),
+                    java.util.HexFormat.of().formatHex(hash(bytes)),gatewayCredential,end);
+            AiCallControl.Handle owned=callControl;
+            java.util.function.Supplier<AiToolEnvelopeAssembler.Response> work=()->{
+                try{
+                    var completed=dispatcher.execute(handler.handler(),end,observed->{
+                        observedAt.set(observed);
+                        return new AiToolCall(properties.systemId(),id.jobId(),toolId,body.get("subject").asString(),
+                                delegation.permissions(),arguments,targets,end,observed);
+                    },owned);
+                    AiToolEnvelopeAssembler.Response assembled;
+                    try{assembled=assembler.assemble(id,completed.observedAt(),completed.result());}
+                    catch(AiToolEnvelopeAssembler.InvalidResult|JacksonException invalid){throw new Failure(503,"SOURCE_UNAVAILABLE","relay");}
+                    if(!clock.instant().isBefore(end))throw new Failure(504,"TIMEOUT","handler");
+                    if(owned!=null)owned.assertLive();
+                    log.internal("relay",assembled.http(),assembled.code(),id.jobId(),id.toolId());
+                    return assembled;
+                }catch(Failure failure){
+                    log.internal(failure.stage(),failure.status(),failure.code(),id.jobId(),id.toolId());
+                    return assembler.failure(id,observedAt.get(),failure.status(),failure.code());
+                }
+            };
+            if(reservation!=null){reservation.send(request,response,end,work,assembler.failure(id,received,504,"TIMEOUT"),owned::close);return;}
+            result=work.get();
+        }catch(Failure failure){
+            if(callControl!=null)callControl.close();
+            log.internal(failure.stage(),failure.status(),failure.code(),id.jobId(),
+                    id.toolId()!=null&&handlers.containsKey(id.toolId())?id.toolId():null);
+            result=assembler.failure(id,observedAt.get(),failure.status(),failure.code());
         }
         response.setStatus(result.http()); response.setContentType("application/json"); response.setCharacterEncoding("UTF-8");
         response.getOutputStream().write(result.body());
+        }catch(Failure failure){
+            var result=assembler.failure(new Identity(null,null,null,null),received,failure.status(),failure.code());
+            response.setStatus(result.http());response.setContentType("application/json");response.getOutputStream().write(result.body());
+        }finally{if(reservation!=null)reservation.close();}
     }
 
     private AiDelegationCodec.Verified verify(JsonNode body, String pdg) {
@@ -131,8 +166,12 @@ public final class AiInternalQueryController {
         if (values.size() != 1 || !values.getFirst().matches("Bearer [^\\s]+") || tokenHash == null) return false;
         return MessageDigest.isEqual(tokenHash, hash(values.getFirst().substring(7)));
     }
-    private static byte[] hash(String value) {
-        try { return MessageDigest.getInstance("SHA-256").digest(value.getBytes(StandardCharsets.UTF_8)); }
+    private static String singleHeader(HttpServletRequest request,String name){
+        var values=Collections.list(request.getHeaders(name));if(values.size()!=1)throw input();return values.getFirst();
+    }
+    private static byte[] hash(String value) {return hash(value.getBytes(StandardCharsets.UTF_8));}
+    private static byte[] hash(byte[] value) {
+        try { return MessageDigest.getInstance("SHA-256").digest(value); }
         catch (NoSuchAlgorithmException failure) { throw new IllegalStateException("SHA-256을 사용할 수 없습니다."); }
     }
     private static JsonNode parse(byte[] bytes) {

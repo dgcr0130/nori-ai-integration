@@ -23,6 +23,7 @@ export class ConsumerApp {
   private proxy: Server | undefined
   private gateway: Server | undefined
   private publicKey: ReturnType<typeof createPublicKey> | undefined
+  private readonly controls = new Map<string, { ticket: string; bodySha: string; deadline: number; claim?: string; grant?: string }>()
   private readonly job = randomUUID()
 
   constructor(readonly mode: 'cookie' | 'header') {}
@@ -43,6 +44,28 @@ export class ConsumerApp {
         for await (const chunk of request) chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk))
         const record = { method: request.method ?? 'GET', path: request.url ?? '/', body: Buffer.concat(chunks).toString('utf8'), headers: request.headers }
         this.requests.push(record)
+        if (record.path === '/internal/ai/v1/calls/control') {
+          expect(record.headers.authorization === `Bearer ${this.gatewayToken}`).toBe(true)
+          expect(record.headers.cookie).toBeUndefined()
+          const control = object(JSON.parse(record.body))
+          expect(control.version).toBe('1')
+          expect(control.systemId).toBe(this.mode === 'cookie' ? 'CookieExample' : 'HeaderExample')
+          if (!Array.isArray(control.calls)) throw new Error('제어 호출 목록이 없습니다.')
+          const decisions = control.calls.map((value: unknown) => {
+            const probe = object(value), id = text(probe.id), capability = this.controls.get(id)
+            if (!capability) throw new Error('등록하지 않은 제어 호출입니다.')
+            expect(probe.ticket === capability.ticket).toBe(true); expect(probe.bodySha256 === capability.bodySha).toBe(true)
+            const end = Date.parse(text(probe.deadline)); expect(Number.isFinite(end)).toBe(true); expect(end).toBeLessThanOrEqual(capability.deadline)
+            const claim = text(probe.claim)
+            if (probe.start === true) capability.claim ??= claim
+            else expect(probe.start).toBe(false)
+            const state = capability.claim === undefined ? 'WAITING' : capability.claim === claim ? 'STARTED' : 'SOURCE_UNAVAILABLE'
+            if (state === 'STARTED') capability.grant ??= new Date(Math.min(end, capability.deadline)).toISOString()
+            return { id, state, validUntil: state === 'STARTED' ? capability.grant : null }
+          })
+          response.setHeader('Content-Type', 'application/json')
+          response.end(JSON.stringify({ version: '1', requestId: text(control.requestId), decisions })); return
+        }
         const claims = this.verifyAssertion(record)
         response.setHeader('Content-Type', 'application/json')
         if (record.path.startsWith('/v1/conversations') && record.method === 'GET') {
@@ -50,14 +73,17 @@ export class ConsumerApp {
         }
         if (record.path === '/v1/query' && record.method === 'POST') {
           expect(claims.dlg).toHaveLength(119)
-          const internal = { version: '1', systemId: claims.sys, jobId: this.job, toolId: 'demo.record.read', subject: claims.sub,
+          const internal = { version: '2', systemId: claims.sys, jobId: this.job, toolId: 'demo.record.read', subject: claims.sub,
             delegationId: claims.dlg, permissionDigest: claims.pdg, arguments: {}, targets: [], deadline: new Date(Date.now() + 10000).toISOString() }
+          const callId = randomUUID(), ticket = randomBytes(32).toString('base64url'), serialized = JSON.stringify(internal)
+          this.controls.set(callId, { ticket, bodySha: createHash('sha256').update(serialized).digest('hex'), deadline: Date.parse(internal.deadline) })
           const result = await fetch(this.base + '/internal/ai/v1/query', { method: 'POST', headers: {
-            Authorization: `Bearer ${this.gatewayToken}`, 'Content-Type': 'application/json', 'X-Request-Id': this.job,
+            'X-AI-Call-Id': callId, 'X-AI-Call-Ticket': ticket, Authorization: `Bearer ${this.gatewayToken}`, 'Content-Type': 'application/json', 'X-Request-Id': this.job,
             'X-Actor-Subject': text(claims.sub), 'X-Delegation-Id': text(claims.dlg),
-          }, body: JSON.stringify(internal) })
+          }, body: serialized })
           expect(result.status).toBe(200)
           const envelope = object(await result.json())
+          expect(envelope.version).toBe('2')
           expect(envelope.status).toBe('SUCCESS')
           this.internalResults.push(text(envelope.status))
           response.writeHead(202)

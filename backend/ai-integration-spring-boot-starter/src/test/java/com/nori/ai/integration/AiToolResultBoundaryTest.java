@@ -208,13 +208,14 @@ class AiToolResultBoundaryTest {
     static final class GatewayContract {
         static final JsonMapper JSON = JsonMapper.builder().enable(StreamReadFeature.STRICT_DUPLICATE_DETECTION)
                 .enable(tools.jackson.databind.DeserializationFeature.FAIL_ON_TRAILING_TOKENS).build();
-        static void accept(int http, byte[] bytes) {
+        static void accept(int http,byte[] bytes){accept(http,bytes,ID.version());}
+        static void accept(int http,byte[] bytes,String version) {
             try {
                 if (bytes.length > 1024 * 1024) throw new IllegalArgumentException();
                 JsonNode node = JSON.readTree(bytes);
                 assertThat(Set.copyOf(node.propertyNames())).isEqualTo(Set.of("version", "systemId", "jobId", "toolId", "status", "observedAt", "data", "missingFields", "warnings", "retentionMeta", "errorCode"));
                 for (String name : List.of("version", "systemId", "jobId", "toolId")) assertThat(node.get(name).asString()).isEqualTo(switch (name) {
-                    case "version" -> ID.version(); case "systemId" -> ID.systemId(); case "jobId" -> ID.jobId(); case "toolId" -> ID.toolId(); default -> throw new AssertionError(); });
+                    case "version" -> version; case "systemId" -> ID.systemId(); case "jobId" -> ID.jobId(); case "toolId" -> ID.toolId(); default -> throw new AssertionError(); });
                 unicode(node); utc(node.get("observedAt"));
                 Status status = Status.valueOf(node.get("status").asString());
                 if (http == 200) {

@@ -73,4 +73,17 @@ class AiResourceBudgetTest {
         resources.verifyDatabase(4,0);assertThat(resources.ready()).isTrue();resources.beginDrain();assertThat(resources.applied().get("payload")).isEqualTo(AiRuntimeResources.payload(p));
         int peak=7;assertThat(peak*p.database().maximumPoolSize()).isEqualTo(28);assertThat(peak*p.tool().maxConcurrent()).isEqualTo(14);
     }
+    @Test void positiveNanosecondWaitAndLongWaitKeepPreciseDeadlineAndFiniteControlTimeout(){
+        var p=defaults();
+        for(var wait:List.of(Duration.ofNanos(1),Duration.ofDays(100))){
+            var tool=new AiIntegrationProperties.ToolBudget(1,1,wait);
+            var draft=new AiIntegrationProperties(p.enabled(),p.browserCredential(),p.systemId(),p.issuer(),p.gatewayBaseUrl(),p.serviceTokenFile(),p.actorPrivateJwkFile(),p.gatewayTokenFile(),p.delegationKeyFile(),p.permissionCodes(),p.reviewPermission(),p.tools(),p.sse(),p.rpc(),tool,p.database(),p.runtime());
+            var metadata=new AiIntegrationProperties.Runtime(p.runtime().configRevision(),p.runtime().normalizedSha256(),AiRuntimeResources.payloadHash(draft),p.runtime().peakEvidenceSha256(),true);
+            var actual=new AiIntegrationProperties(draft.enabled(),draft.browserCredential(),draft.systemId(),draft.issuer(),draft.gatewayBaseUrl(),draft.serviceTokenFile(),draft.actorPrivateJwkFile(),draft.gatewayTokenFile(),draft.delegationKeyFile(),draft.permissionCodes(),draft.reviewPermission(),draft.tools(),draft.sse(),draft.rpc(),draft.tool(),draft.database(),metadata);
+            var resources=new AiRuntimeResources(actual);assertThat(actual.tool().queueWaitLimit()).isEqualTo(wait);
+            assertThat(actual.control().requestTimeoutMillis()).isEqualTo(wait.toMillis()<1?1:2000);
+            assertThat(resources.applied().toString()).contains("queryProtocolVersion=2","maxConnections=1","reservedBytesPerConnection=212992");
+        }
+    }
+
 }

@@ -27,6 +27,7 @@ public final class AiToolDispatcher implements AutoCloseable {
     private final Duration queueWait;
     private final AiRuntimeResources resources;
     private volatile boolean draining;
+    private final java.util.concurrent.atomic.AtomicInteger handlers=new java.util.concurrent.atomic.AtomicInteger();
     public AiToolDispatcher(Clock clock, AiRuntimeResources resources) {
         this(clock,resources.properties().tool().maxConcurrent(),resources.properties().tool().maxQueued(),resources.properties().tool().queueWaitLimit(),resources);
     }
@@ -40,8 +41,12 @@ public final class AiToolDispatcher implements AutoCloseable {
         executor.allowCoreThreadTimeOut(true);
         if(resources!=null)resources.registerDrain(this::drained,()->{draining=true;executor.shutdown();});
     }
+    public interface StartControl {
+        void beforeStart(Instant deadline);void assertLive();void onStop(Runnable listener);Failure failure();void executionFinished();
+    }
     public record Completed(AiToolResult result,Instant observedAt) {}
-    public Completed execute(AiToolHandler handler,Instant deadline,Function<Instant,AiToolCall> call) {
+    public Completed execute(AiToolHandler handler,Instant deadline,Function<Instant,AiToolCall> call){return execute(handler,deadline,call,null);}
+    public Completed execute(AiToolHandler handler,Instant deadline,Function<Instant,AiToolCall> call,StartControl control) {
         if(draining || resources!=null && !resources.ready()) throw new Failure(503,"SOURCE_UNAVAILABLE","handler");
         if(!clock.instant().isBefore(deadline) || Thread.currentThread().isInterrupted()) throw timeout();
         Instant waitingUntil=clock.instant().plus(queueWait);
@@ -50,12 +55,19 @@ public final class AiToolDispatcher implements AutoCloseable {
         var started=new CompletableFuture<Instant>();
         final Future<Completed> future;
         try { future=executor.submit(()->{
+            try{
+            if(control!=null)try{control.beforeStart(waitEnd);}catch(Failure denied){throw new ControlDenied(denied);}
             Instant observed=clock.instant();
             if(!observed.isBefore(waitEnd) || Thread.currentThread().isInterrupted()) { started.completeExceptionally(new Expired()); throw new Expired(); }
             started.complete(observed);
             if(Thread.currentThread().isInterrupted() || !clock.instant().isBefore(deadline)) throw new Expired();
-            return new Completed(handler.handle(call.apply(observed)),observed);
+            if(control!=null)try{control.assertLive();}catch(Failure denied){throw new ControlDenied(denied);}
+            handlers.incrementAndGet();
+            try{return new Completed(handler.handle(call.apply(observed)),observed);}
+            finally{handlers.decrementAndGet();}
+            }catch(ControlDenied denied){started.completeExceptionally(denied);throw denied;}finally{if(control!=null)control.executionFinished();}
         }); } catch(RejectedExecutionException busy) { throw new Failure(429,"SOURCE_BUSY","handler"); }
+        if(control!=null)control.onStop(()->{future.cancel(true);if(future instanceof Runnable runnable)executor.remove(runnable);started.completeExceptionally(control.failure());});
         try {
             started.get(nanos(waitEnd),TimeUnit.NANOSECONDS);
             Completed result=future.get(nanos(deadline),TimeUnit.NANOSECONDS);
@@ -63,9 +75,11 @@ public final class AiToolDispatcher implements AutoCloseable {
             return result;
         } catch(TimeoutException timeout) { throw timeout(); }
         catch(InterruptedException interrupted) { Thread.currentThread().interrupt(); throw timeout(); }
-        catch(java.util.concurrent.CancellationException cancelled){throw timeout();}
+        catch(java.util.concurrent.CancellationException cancelled){throw control!=null&&control.failure()!=null?control.failure():timeout();}
         catch(ExecutionException failed) {
             if(failed.getCause() instanceof Expired) throw timeout();
+            if(failed.getCause() instanceof ControlDenied denied)throw denied.reason;
+            if(control!=null&&failed.getCause()==control.failure())throw control.failure();
             throw new Failure(503,"SOURCE_UNAVAILABLE","handler");
         } finally {
             future.cancel(true);
@@ -75,7 +89,9 @@ public final class AiToolDispatcher implements AutoCloseable {
     }
     private long nanos(Instant end) { Duration remaining=Duration.between(clock.instant(),end); if(remaining.isZero()||remaining.isNegative())throw timeout(); return remaining.toNanos(); }
     private static Failure timeout(){return new Failure(504,"TIMEOUT","handler");}
+    private static final class ControlDenied extends RuntimeException {private static final long serialVersionUID=1L;private final Failure reason;ControlDenied(Failure reason){this.reason=reason;}}
     private static final class Expired extends RuntimeException { private static final long serialVersionUID=1L; }
+    public int activeHandlerCount(){return handlers.get();}
     public int activeCount(){return executor.getActiveCount();}
     public int queuedCount(){return executor.getQueue().size();}
     public boolean drained(){return activeCount()==0 && queuedCount()==0;}

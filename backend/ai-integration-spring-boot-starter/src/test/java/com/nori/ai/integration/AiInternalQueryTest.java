@@ -393,11 +393,11 @@ class AiInternalQueryTest {
         }
     }
     @Test void realServletSecurityChainPrecedesHostAndDoesNotResolveCookieCsrfOrCreateSession() throws Exception {
-        try (var f = new Fixture(directory)) {
+        try (var f = new Fixture(directory);var gateway=new AiCallControlTest.Gateway()) {
             var p = f.properties; var properties = new LinkedHashMap<String, Object>(); String prefix = "nori.ai.integration.";
             properties.put("server.address", "127.0.0.1"); properties.put("server.port", "0"); properties.put("logging.level.root", "WARN"); properties.put("spring.main.banner-mode", "off");
             properties.put(prefix + "enabled", true); properties.put(prefix + "system-id", p.systemId()); properties.put(prefix + "issuer", p.issuer());
-            properties.put(prefix + "gateway-base-url", p.gatewayBaseUrl()); properties.put(prefix + "service-token-file", p.serviceTokenFile().toString()); properties.put(prefix + "actor-private-jwk-file", p.actorPrivateJwkFile().toString());
+            properties.put(prefix + "gateway-base-url", gateway.base()); properties.put(prefix + "service-token-file", p.serviceTokenFile().toString()); properties.put(prefix + "actor-private-jwk-file", p.actorPrivateJwkFile().toString());
             properties.put(prefix + "gateway-token-file", p.gatewayTokenFile().toString()); properties.put(prefix + "delegation-key-file", p.delegationKeyFile().toString());
             properties.put(prefix + "permission-codes[0]", "AI_READ"); properties.put(prefix + "permission-codes[1]", "AI_REVIEW"); properties.put(prefix + "review-permission", "AI_REVIEW");
             properties.put(prefix + "tools[0].id", "example.read"); properties.put(prefix + "tools[0].required-permissions[0]", "AI_READ");
@@ -406,14 +406,15 @@ class AiInternalQueryTest {
             try (var context = new SpringApplicationBuilder(Host.class).web(WebApplicationType.SERVLET).properties(properties).run(); var client = java.net.http.HttpClient.newHttpClient()) {
                 String base = "http://127.0.0.1:" + ((WebServerApplicationContext) context).getWebServer().getPort();
                 var now = Clock.systemUTC(); var codec = new AiDelegationCodec(p, now);
-                var body = f.body(); body.put("delegationId", codec.issue("actor_SECRET_MARKER", Set.of("AI_READ"))).put("deadline", now.instant().plusSeconds(10).toString());
+                var body = f.body(); body.put("version","2");body.put("delegationId", codec.issue("actor_SECRET_MARKER", Set.of("AI_READ"))).put("deadline", now.instant().plusSeconds(10).toString());
                 var request = java.net.http.HttpRequest.newBuilder(java.net.URI.create(base + AiInternalQueryController.PATH))
-                        .header("Content-Type", "application/json").header("Authorization", "Bearer " + f.token).header("Cookie", "JSESSIONID=ignored; token=SECRET_MARKER")
+                        .header("X-AI-Call-Id",java.util.UUID.randomUUID().toString()).header("X-AI-Call-Ticket","t".repeat(43)).header("Content-Type", "application/json").header("Authorization", "Bearer " + f.token).header("Cookie", "JSESSIONID=ignored; token=SECRET_MARKER")
                         .header("X-Request-Id", body.get("jobId").asString()).header("X-Actor-Subject", body.get("subject").asString()).header("X-Delegation-Id", body.get("delegationId").asString())
                         .POST(java.net.http.HttpRequest.BodyPublishers.ofByteArray(PhaseTwoFixtures.JSON.writeValueAsBytes(body))).build();
                 var response = client.send(request, java.net.http.HttpResponse.BodyHandlers.ofByteArray());
                 assertThat(response.statusCode()).isEqualTo(200); assertThat(response.headers().allValues("Set-Cookie")).isEmpty();
-                AiToolResultBoundaryTest.GatewayContract.accept(200, response.body());
+                assertThat(PhaseTwoFixtures.JSON.readTree(response.body()).path("version").asString()).isEqualTo("2");
+                AiToolResultBoundaryTest.GatewayContract.accept(200,response.body(),"2");
                 assertThat(HOST_RESOLVES).hasValue(0); assertThat(HOST_HANDLES).hasValue(1);
                 var denied = client.send(java.net.http.HttpRequest.newBuilder(java.net.URI.create(base + AiInternalQueryController.PATH)).GET().build(), java.net.http.HttpResponse.BodyHandlers.ofByteArray());
                 assertThat(denied.statusCode()).isBetween(400, 499);
