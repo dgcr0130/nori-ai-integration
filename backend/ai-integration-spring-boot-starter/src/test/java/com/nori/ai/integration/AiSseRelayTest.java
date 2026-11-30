@@ -243,8 +243,10 @@ class AiSseRelayTest {
     }
 
     @Test void streamAdmissionUsesDerivedConnectionBudgetAndFiniteTimers() throws Exception {
-        var properties=PhaseTwoFixtures.keys(directory.resolve("bounded"),gateway.base(),BrowserCredential.HEADER,List.of("AI_READ","AI_REVIEW")).properties();
-        var release=new CountDownLatch(1);gateway.streaming=exchange->{try(exchange){release.await();}catch(InterruptedException interrupted){Thread.currentThread().interrupt();}};
+        // 차단한 upstream 요청이 공용 대역의 다음 시험 요청 기록에 섞이지 않도록 이 시험 전용 대역을 닫고 끝냅니다.
+        try(var upstream=new PhaseTwoFixtures.Gateway()){
+        var properties=PhaseTwoFixtures.keys(directory.resolve("bounded"),upstream.base(),BrowserCredential.HEADER,List.of("AI_READ","AI_REVIEW")).properties();
+        var release=new CountDownLatch(1);upstream.streaming=exchange->{try(exchange){release.await();}catch(InterruptedException interrupted){Thread.currentThread().interrupt();}};
         try(var ownGateway=new com.nori.ai.integration.web.AiGatewayRelay(properties)){
             var identities=new com.nori.ai.integration.security.AiIdentityService(request->PhaseTwoFixtures.LOGGED_IN,properties);
             try(var own=new AiSseRelay(ownGateway,identities,new PhaseTwoFixtures.ManualTimers())){
@@ -258,7 +260,8 @@ class AiSseRelayTest {
                 }
                 assertThat(own.activeConnections()).isEqualTo(maximum);assertThat(own.pendingTimers()).isEqualTo(maximum*2);
             }
-        }finally{release.countDown();gateway.streaming=null;}
+        }finally{release.countDown();}
+        }
     }
 
     @Test void heartbeatWaitsForCompleteFrameAndPreservesSplitPayloadBytes() throws Exception {
