@@ -36,7 +36,8 @@ class AiResourceBudgetTest {
         assertThat(resources.applied()).containsEntry("configRevision","c".repeat(64)).containsEntry("relayPayloadSha256",payload);
         assertThatThrownBy(()->resources.reloadMetadata(new AiIntegrationProperties.Runtime("d".repeat(64),"d".repeat(64),"d".repeat(64),"b".repeat(64),true))).isInstanceOf(IllegalArgumentException.class);
         resources.beginDrain();assertThat(resources.ready()).isFalse();
-        assertThatThrownBy(()->new AiRuntimeResources(new AiIntegrationProperties(true,null,null,null,null,null,null,null,null,null,null,null))).isInstanceOf(IllegalStateException.class);
+        var invalid=new AiIntegrationProperties(p.enabled(),p.browserCredential(),p.systemId(),p.issuer(),p.gatewayBaseUrl(),p.serviceTokenFile(),p.actorPrivateJwkFile(),p.gatewayTokenFile(),p.delegationKeyFile(),p.permissionCodes(),p.reviewPermission(),p.tools(),p.sse(),p.rpc(),new AiIntegrationProperties.ToolBudget(0,0,Duration.ofSeconds(60)),p.database(),p.runtime());
+        assertThatThrownBy(()->new AiRuntimeResources(invalid)).isInstanceOf(IllegalStateException.class).hasMessage("AI 파생 자원 예산이 유효하지 않습니다.");
     }
     @Test void generatedYamlBindingAndMetadataFileReloadUseTheActualPayload(@org.junit.jupiter.api.io.TempDir java.nio.file.Path directory) throws Exception {
         var p=budget(PhaseTwoFixtures.keys(directory,"http://127.0.0.1:1",AiIntegrationProperties.BrowserCredential.HEADER,List.of("AI_READ")).properties(),100,25,2,98);

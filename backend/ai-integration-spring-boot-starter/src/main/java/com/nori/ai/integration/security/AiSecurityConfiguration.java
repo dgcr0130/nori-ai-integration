@@ -48,7 +48,7 @@ public class AiSecurityConfiguration {
 
     @Bean SmartInitializingSingleton aiRuntimeDatabaseVerifier(AiRuntimeResources resources,ConfigurableListableBeanFactory beans) {
         return ()->{
-            if(resources.properties().tools().isEmpty())return;
+            if(resources.properties().tools().isEmpty()||resources.properties().database()==null)return;
             var sources=beans.getBeansOfType(javax.sql.DataSource.class);
             if(sources.size()!=1)return;
             var source=sources.values().iterator().next();

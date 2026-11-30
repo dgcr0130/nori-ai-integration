@@ -116,7 +116,7 @@ public final class AiInternalQueryController {
             Map<String, Object> arguments = object(body.get("arguments"));
             // 인증·입력/위임의 기존 오류 우선순위를 보존한 뒤 정상 조회의 연결 자리를 확보합니다.
             if(responses!=null)reservation=responses.reserve(request);
-            if(control!=null)callControl=control.register(singleHeader(request,"X-AI-Call-Id"),singleHeader(request,"X-AI-Call-Ticket"),
+            if(control!=null&&properties.control().queryProtocolVersion()==2)callControl=control.register(singleHeader(request,"X-AI-Call-Id"),singleHeader(request,"X-AI-Call-Ticket"),
                     java.util.HexFormat.of().formatHex(hash(bytes)),gatewayCredential,end);
             AiCallControl.Handle owned=callControl;
             java.util.function.Supplier<AiToolEnvelopeAssembler.Response> work=()->{
@@ -138,7 +138,7 @@ public final class AiInternalQueryController {
                     return assembler.failure(id,observedAt.get(),failure.status(),failure.code());
                 }
             };
-            if(reservation!=null){reservation.send(request,response,end,work,assembler.failure(id,received,504,"TIMEOUT"),owned::close);return;}
+            if(reservation!=null){reservation.send(request,response,end,work,assembler.failure(id,received,504,"TIMEOUT"),()->{if(owned!=null)owned.close();});return;}
             result=work.get();
         }catch(Failure failure){
             if(callControl!=null)callControl.close();

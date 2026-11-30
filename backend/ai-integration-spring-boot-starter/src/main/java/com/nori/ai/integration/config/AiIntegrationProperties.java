@@ -56,6 +56,10 @@ public record AiIntegrationProperties(
     public AiIntegrationProperties {
         permissionCodes = permissionCodes == null ? List.of() : List.copyOf(permissionCodes);
         tools = tools == null ? List.of() : List.copyOf(tools);
+        if(sse==null)sse=new Sse(64,65536,java.time.Duration.ofSeconds(180));
+        if(rpc==null)rpc=new Rpc(64,65536);
+        if(tool==null)tool=new ToolBudget(8,0,java.time.Duration.ofSeconds(60));
+        if(control==null)control=new Control(1,1,1,65536,3*65536+16384,4096,(int)Math.max(1,Math.min(2000,tool.queueWaitLimit().toMillis())));
     }
 
     public AiIntegrationProperties(boolean enabled, BrowserCredential browserCredential, String systemId, String issuer,
