@@ -102,12 +102,12 @@ public final class AiGatewayRelay implements AutoCloseable {
     }
 
     public ClassicHttpResponse open(HttpUriRequestBase request) throws IOException {
-        if(!resources.ready())throw new IOException("AI 중계 준비가 완료되지 않았습니다.");
+        if(!resources.transportReady())throw new IOException("AI 중계 준비가 완료되지 않았습니다.");
         return client.executeOpen(null, request, null);
     }
 
     public ClassicHttpResponse openSse(HttpUriRequestBase request) throws IOException {
-        if(!resources.ready())throw new IOException("AI 중계 준비가 완료되지 않았습니다.");
+        if(!resources.transportReady())throw new IOException("AI 중계 준비가 완료되지 않았습니다.");
         return sseClient.executeOpen(null,request,null);
     }
 

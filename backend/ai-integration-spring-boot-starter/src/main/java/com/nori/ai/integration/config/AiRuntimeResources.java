@@ -15,6 +15,15 @@ public final class AiRuntimeResources implements org.springframework.context.Sma
     private final AiIntegrationProperties properties;
     private volatile AiIntegrationProperties.Runtime metadata;
     private final AtomicBoolean draining = new AtomicBoolean();
+    private volatile Quiescence quiescence;
+    /** CI가 영속 operation 단계와 실제 Pod에 결속한 신호만 수용합니다. 종료 drain과 자원 수명을 공유하지 않습니다. */
+    public record Quiescence(String operationId, String podUid, long version, String relayPayloadSha256, boolean active) {
+        public Quiescence {
+            if (operationId == null || !operationId.matches("[A-Za-z0-9_.:-]{1,256}")
+                    || podUid == null || !podUid.matches("[A-Za-z0-9_.:-]{1,128}") || version < 1
+                    || !digest(relayPayloadSha256)) throw new IllegalArgumentException("AI 일시 제한 신호의 식별자가 유효하지 않습니다.");
+        }
+    }
     private volatile boolean databaseVerified;
     private final java.util.List<java.util.function.BooleanSupplier> occupants=new java.util.concurrent.CopyOnWriteArrayList<>();
     private final java.util.List<Runnable> stopAccepting=new java.util.concurrent.CopyOnWriteArrayList<>();
@@ -26,7 +35,32 @@ public final class AiRuntimeResources implements org.springframework.context.Sma
         databaseVerified = properties.tools().isEmpty();
     }
     public AiIntegrationProperties properties() { return properties; }
-    public boolean ready() { return metadata != null && databaseVerified && !draining.get(); }
+    public boolean ready() { return transportReady() && (quiescence == null || !quiescence.active()); }
+    /** 이미 예약한 연결은 일시 제한 뒤에도 완료할 수 있으며 실제 종료 때만 송신을 닫습니다. */
+    public boolean transportReady() { return metadata != null && databaseVerified && !draining.get(); }
+    public Quiescence quiescence() { return quiescence; }
+    public synchronized void quiesce(Quiescence signal) {
+        if (!signal.active() || draining.get() || !signal.relayPayloadSha256().equals(metadata.relayPayloadSha256()))
+            throw new IllegalStateException("AI 일시 제한 신호가 현재 자원과 다릅니다.");
+        if (signal.equals(quiescence)) return;
+        if (quiescence != null && quiescence.active()
+                && (!signal.operationId().equals(quiescence.operationId()) || !signal.podUid().equals(quiescence.podUid())))
+            throw new IllegalStateException("AI 일시 제한 중 다른 operation으로 바꿀 수 없습니다.");
+        if (quiescence != null && signal.version() <= quiescence.version())
+            throw new IllegalStateException("AI 일시 제한 신호가 이전 단계입니다.");
+        quiescence = signal;
+    }
+    /** TTL·조회 성공으로 자동 복원하지 않고 동일 operation/Pod의 후속 신호를 요구합니다. */
+    public synchronized void resume(Quiescence signal) {
+        if (signal.active() || draining.get() || quiescence == null
+                || !signal.operationId().equals(quiescence.operationId()) || !signal.podUid().equals(quiescence.podUid())
+                || !signal.relayPayloadSha256().equals(metadata.relayPayloadSha256())
+                || !signal.relayPayloadSha256().equals(quiescence.relayPayloadSha256()))
+            throw new IllegalStateException("AI 일시 제한 복원 신호가 현재 operation과 다릅니다.");
+        if (signal.equals(quiescence)) return;
+        if (signal.version() <= quiescence.version()) throw new IllegalStateException("AI 일시 제한 복원 신호가 이전 단계입니다.");
+        quiescence = signal;
+    }
     public boolean draining() { return draining.get(); }
     public void registerDrain(java.util.function.BooleanSupplier drained,Runnable stop) { occupants.add(drained);stopAccepting.add(stop); }
     public synchronized void beginDrain() { if(draining.compareAndSet(false,true))stopAccepting.forEach(Runnable::run); }
