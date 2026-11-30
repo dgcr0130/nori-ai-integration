@@ -11,7 +11,7 @@ interface LogicalQuestion { path: string; body: string; key: string; query: stri
 interface ConversationEntry { id: string; title: string | null }
 interface Citation { number: number; evidenceId: string; sourceType: string; title: string | null }
 interface Answer { kind: string; text: string; citations: Citation[] }
-interface Result { jobId: string; jobStatus: string; answer: Answer | null; diagnostics?: string[]; denied: boolean }
+interface Result { jobId: string; jobStatus: string; answer: Answer | null; diagnostics?: string[]; denied: boolean; clarification?: string | null; unsupported?: boolean }
 interface Message { id: string; role: string; content: string | Result }
 interface Job { accepted: Accepted; active: boolean; lastId: string; interrupted: boolean }
 interface State {
@@ -60,13 +60,17 @@ export function displayAnswer(answer: Record<string, unknown>): string {
   return projected
 }
 
-function resultView(value: unknown): Result {
+export function resultView(value: unknown): Result {
   const root = object(value)
   const result = root.result === null || root.result === undefined ? null : object(root.result)
   const payload = result === null ? null : object(result.payload)
   const answer = payload?.answer === undefined || payload.answer === null ? null : object(payload.answer)
+  const clarification = result?.clarification === undefined || result.clarification === null ? null : object(result.clarification)
+  const scenarioKind = Array.isArray(clarification?.fields) && clarification.fields.includes('scenarioKind')
   return {
     jobId: text(root.jobId), jobStatus: text(root.jobStatus), denied: root.resultAccess === 'DENIED',
+    clarification: scenarioKind ? '말씀하신 시나리오가 모델 Message Flow, 실행한 데모, 배포 절차 중 어느 것인지 알려 주세요.' : null,
+    unsupported: result?.status === 'UNSUPPORTED' || payload?.status === 'UNSUPPORTED',
     diagnostics: coverageDiagnostics(payload?.coverage),
     answer: answer === null ? null : {
       kind: text(answer.kind), text: displayAnswer(answer),
@@ -751,17 +755,19 @@ function without(sources: Record<string, string | null>, key: string): Record<st
   return rest
 }
 
-function AnswerView({ result, model }: { result: Result; model: ConversationModel }) {
+export function AnswerView({ result, model }: { result: Result; model: ConversationModel }) {
   const blocked = model.snapshot().validating || model.snapshot().blocked || !model.snapshot().ready
   if (result.denied) return <p>결과를 읽을 권한이 없습니다.</p>
+  if (result.unsupported) return <p>이 요청은 현재 AI의 실행 지원 범위에 포함되지 않습니다.</p>
   const exceptional = ['FAILED', 'CANCELLED', 'TIMED_OUT'].includes(result.jobStatus)
   const partial = result.jobStatus === 'PARTIAL' || result.answer?.kind === 'PARTIAL'
   // 실제 부족의 의미는 보존한다. 본문에 이미 있는 안내는 중복 장식으로 붙이지 않는다.
-  const partialInBody = result.answer && /일부 자료|확인할 수 없|정리하지 못|최신 자료|확정할 수 없/.test(result.answer.text)
+  const partialInBody = result.answer && /일부 자료|확인할 수 없|정리하지 못|최신 자료|확정할 수 없|확인하지 못한 요구와 범위/.test(result.answer.text)
   return <section aria-label="답변">
     {!!result.diagnostics?.length && <aside aria-label="추가 근거 진단" className="muted">{result.diagnostics.map(message => <p key={message}>{message}</p>)}</aside>}
-    {exceptional && <p className="muted">{statusLabel(result.jobStatus)}</p>}
-    {!exceptional && !partial && !result.answer && <p className="muted">{statusLabel(result.jobStatus)}</p>}
+    {result.clarification && <p>{result.clarification}</p>}
+    {exceptional && !result.clarification && <p className="muted">{statusLabel(result.jobStatus)}</p>}
+    {!exceptional && !partial && !result.answer && !result.clarification && <p className="muted">{statusLabel(result.jobStatus)}</p>}
     {!exceptional && partial && !partialInBody && <p className="muted">일부 자료를 확인할 수 없습니다.</p>}
     {result.answer && <>
       <p className="answer-text">{result.answer.text}</p>

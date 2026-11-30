@@ -5,3 +5,4 @@ front/dist/
 front/test-results/
 front/playwright-report/
 examples/*/node_modules/
+/.claude/progress/
