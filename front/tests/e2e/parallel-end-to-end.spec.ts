@@ -30,6 +30,7 @@ test('실제 TC의 다섯 위젯은 서로 다른 대화와 결과를 유지한�
       const identity = await session.json() as { integrationVersion?: string; subject?: string; canReview?: boolean }
       expect(identity.integrationVersion).toBe(inputs.integrationVersion)
       expect(typeof identity.subject === 'string' && identity.subject.length > 0).toBe(true)
+      expect(typeof identity.canReview).toBe('boolean')
       expect(identity.canReview).toBe(inputs.users[user]?.review)
       if (!identity.subject || subjects.has(identity.subject)) throw new Error('서로 다른 실제 사용자 다섯 명이 필요합니다.')
       subjects.add(identity.subject)
@@ -53,10 +54,14 @@ test('실제 TC의 다섯 위젯은 서로 다른 대화와 결과를 유지한�
       expect(body.jobId).not.toBe('')
       const row = { user, ...body, acceptedAt: Date.now(), completedAt: 0 }
       calls.push(row)
-      const result = page.waitForResponse(value => value.request().method() === 'GET' && new URL(value.url()).pathname === `/api/ai/v1/analyses/${body.jobId}` && value.status() === 200)
       await expect(page.getByRole('region', { name: '답변', exact: true })).toContainText(input.expectedAnswer, { timeout: 180_000 })
-      const terminal = await result
-      expect((await terminal.json() as { jobStatus?: string }).jobStatus).toMatch(/^(SUCCEEDED|PARTIAL)$/)
+      const terminal = await page.request.get(new URL(`/api/ai/v1/analyses/${body.jobId}`, url).href)
+      expect(terminal.status()).toBe(200)
+      const result = await terminal.json() as { jobId?: string; jobStatus?: string; result?: { payload?: { answer?: { kind?: string; text?: string } } } }
+      expect(result.jobId).toBe(body.jobId)
+      expect(result.jobStatus).toMatch(/^(SUCCEEDED|PARTIAL)$/)
+      expect(result.result?.payload?.answer?.kind).toBe('ANSWER')
+      expect(result.result?.payload?.answer?.text).toContain(input.expectedAnswer)
       row.completedAt = Date.now()
     }))
     expect(new Set(calls.map(row => row.jobId)).size).toBe(5)
