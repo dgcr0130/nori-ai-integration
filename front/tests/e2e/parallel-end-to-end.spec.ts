@@ -139,9 +139,11 @@ test('실제 TC의 다섯 위젯은 서로 다른 대화와 결과를 유지한�
     expect(new Set(calls.map(row => row.conversationId)).size).toBe(5)
     expect(Math.max(...calls.map(row => row.acceptedAt))).toBeLessThan(Math.min(...calls.map(row => row.completedAt)))
     for (const row of calls) {
-      const other = contexts[(row.user + 1) % contexts.length]
+      const otherUser = (row.user + 1) % contexts.length
+      const other = contexts[otherUser]
       if (!other) throw new Error('타 사용자 context가 없습니다.')
-      const denied = await other.request.get(new URL(`/api/ai/v1/analyses/${row.jobId}`, url).href)
+      // 타 사용자의 실제 인증으로 조회해야 인증 실패(401)가 아닌 소유권 거절(404)을 확인합니다.
+      const denied = await other.request.get(new URL(`/api/ai/v1/analyses/${row.jobId}`, url).href, { headers: authorization.get(otherUser) })
       expect(denied.status()).toBe(404)
       expect(streams.get(row.jobId)?.some(stream => stream.user === row.user && stream.status === 200 && stream.contentType.startsWith('text/event-stream'))).toBe(true)
     }
