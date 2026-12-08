@@ -3,6 +3,7 @@ package com.nori.ai.integration;
 import static org.assertj.core.api.Assertions.assertThat;
 
 import com.nori.ai.integration.api.AiRequestIdentity;
+import com.nori.ai.integration.config.AiIntegrationAutoConfiguration;
 import com.nori.ai.integration.config.AiIntegrationProperties.BrowserCredential;
 import com.nori.ai.integration.security.AiDelegationCodec;
 import java.net.http.HttpResponse;
@@ -122,7 +123,7 @@ class AiBrowserRelayTest {
         var session = app.send("GET", "/api/ai/session", new byte[0]);
         var body = PhaseTwoFixtures.JSON.readTree(session.body());
         assertThat(body.size()).isEqualTo(4); assertThat(body.get("canReview").asBoolean()).isTrue();
-        assertThat(body.get("integrationVersion").asString()).isEqualTo("1.0.7");
+        assertThat(body.get("integrationVersion").asString()).isEqualTo(AiIntegrationAutoConfiguration.INTEGRATION_VERSION);
         assertThat(body.get("csrf").isNull()).isTrue();
         assertThat(session.headers().firstValue("Set-Cookie")).isEmpty();
         var inheritedRequest = new MockHttpServletRequest("GET", "/api/ai/session");

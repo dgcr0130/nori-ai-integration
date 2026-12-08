@@ -8,7 +8,7 @@ function deferred<T>() {
   const promise = new Promise<T>((yes, no) => { resolve = yes; reject = no })
   return { promise, resolve, reject }
 }
-const alice: Session = { subject: 'alice', canReview: false, csrf: null, integrationVersion: '1.0.8-phase3.1' }
+const alice: Session = { subject: 'alice', canReview: false, csrf: null, integrationVersion: '1.0.8-phase4.1' }
 const detail = (id: string, body = id) => ({ conversation: { id }, messages: [{ messageId: id, role: 'assistant', content: body }] })
 const tick = async () => { for (let i = 0; i < 15; i++) await Promise.resolve() }
 

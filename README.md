@@ -2,7 +2,7 @@
 
 ## 브로커 protocol1 후보
 
-로컬 Maven 후보는 `com.nori.ai:ai-integration-spring-boot-starter:1.0.8-phase3.1`입니다. 공통 루트에서 `.\gradlew.bat :backend:ai-integration-spring-boot-starter:publishToMavenLocal`을 실행합니다. 구판 검증은 공식 Maven 패키지의 1.0.6 JAR을 같은 출처 실험에서 사용합니다. 후보로 전환하기 전 각 호스트에 실제 배포한 스타터와 브라우저 자산의 SHA-256 및 판본을 각각 기록합니다.
+로컬 Maven 후보는 `com.nori.ai:ai-integration-spring-boot-starter:1.0.8-phase4.1`입니다. 공통 루트에서 `.\gradlew.bat :backend:ai-integration-spring-boot-starter:publishToMavenLocal`을 실행합니다. 구판 검증은 공식 Maven 패키지의 1.0.6 JAR을 같은 출처 실험에서 사용합니다. 후보로 전환하기 전 각 호스트에 실제 배포한 스타터와 브라우저 자산의 SHA-256 및 판본을 각각 기록합니다.
 
 - `nori.ai.integration.gateway-base-url`에는 브로커 전용 주소를 설정합니다. `service-token-file`은 호스트에서 브로커로 가는 자격입니다. `gateway-token-file`은 브로커에서 호스트의 `/internal/ai/v1/query`와 `/internal/ai/v1/access-decisions`로 갈 때 사용하는 별도 자격입니다. 브로커에는 호스트의 위임 HMAC 키나 actor 개인 키를 공급하지 않습니다.
 - `nori.ai.host.registration-revision`은 브로커 등록 파일의 `revision`과 일치시킵니다. 브로커 등록의 도구 계약에는 입력·출력 필드 및 타입과 필수 권한 전체를 적습니다. 호스트의 `AiAccessDecisionProvider` 구현은 배포한 도구의 판본을 반환하고 업무 정본으로 판정합니다. 현재 판정을 확인할 수 없는 범위는 닫힙니다.

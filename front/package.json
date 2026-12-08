@@ -1,7 +1,7 @@
 {
   "name": "nori-ai-integration-widget",
   "private": true,
-  "version": "1.0.8-phase3.1",
+  "version": "1.0.8-phase4.1",
   "type": "module",
   "scripts": {
     "build": "tsc --noEmit && vite build",

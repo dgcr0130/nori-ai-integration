@@ -60,13 +60,27 @@ class AiAccessDecisionTest {
         body.put("registrationRevision", "phase3");
         body.put("expiresAt", NOW.plusSeconds(20).toString());
         body.put("permissionDigest", AiDelegationCodec.digest(CODES));
-        body.put("scopes", List.of(new AiAccessDecisionProvider.Scope("example.read", "EQP", null, null,
-                POLICY.contract("example.read").digest("example.read"))));
+        String contract = POLICY.contract("example.read").digest("example.read");
+        var consumer = new AiAccessDecisionProvider.Scope("example.read", "EQP", null, null, contract);
+        var producer = new AiAccessDecisionProvider.Scope("example.read", "EQP", "row:1", "value", contract);
+        body.put("scopes", List.of(consumer));
         body.put("inputDigest", "b".repeat(64));
         body.put("delegationId", delegation);
         body.put("actorAssertion", null);
         assertThat(call(endpoint, body, token, delegation).getStatus()).isEqualTo(200);
         assertThat(JSON.readTree(call(endpoint, body, token, delegation).getContentAsByteArray()).get("verdict").asString()).isEqualTo("ALLOW");
+        body.put("scopes", List.of(consumer, producer));
+        var approved = JSON.readTree(call(endpoint, body, token, delegation).getContentAsByteArray());
+        assertThat(approved.get("verdict").asString()).isEqualTo("ALLOW");
+        assertThat(approved.get("scopes").get(1).get("rowId").asString()).isEqualTo("row:1");
+        body.put("scopes", List.of(producer, consumer));
+        assertThat(call(endpoint, body, token, delegation).getStatus()).isEqualTo(400);
+        body.put("scopes", List.of(consumer, new AiAccessDecisionProvider.Scope("unknown.read", "EQP", "row:1", "value", contract)));
+        assertThat(JSON.readTree(call(endpoint, body, token, delegation).getContentAsByteArray()).get("verdict").asString())
+                .isEqualTo("UNKNOWN");
+        body.put("scopes", List.of(consumer, producer, producer));
+        assertThat(call(endpoint, body, token, delegation).getStatus()).isEqualTo(400);
+        body.put("scopes", List.of(consumer));
         assertThat(call(endpoint, body, "invalid", delegation).getStatus()).isEqualTo(401);
         body.put("attempt", true);
         assertThat(call(endpoint, body, token, delegation).getStatus()).isEqualTo(400);

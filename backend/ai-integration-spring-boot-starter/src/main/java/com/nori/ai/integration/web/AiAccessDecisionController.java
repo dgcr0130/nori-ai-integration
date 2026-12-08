@@ -117,7 +117,8 @@ public final class AiAccessDecisionController {
         }
         if (!clock.instant().isBefore(expires) || expires.isAfter(verified.expiresAt())) throw denied();
         var scopes = scopes(body.get("scopes"));
-        if (purpose == Purpose.QUERY_SEND && (scopes.size() != 1 || scopes.getFirst().rowId() != null
+        // 첫 범위가 실제 소비 도구를 결속하며 나머지 근거도 같은 정본 승인에 포함합니다.
+        if (purpose == Purpose.QUERY_SEND && (scopes.getFirst().rowId() != null
                 || scopes.getFirst().toolId().startsWith("document."))) throw input();
         return new Request(system, subject, job, purpose, boundary, attempt.intValue(), revision, expires,
                 scopes, digest, pdg, verified.permissions());

@@ -8,6 +8,7 @@ import ch.qos.logback.classic.Level;
 import ch.qos.logback.classic.Logger;
 import ch.qos.logback.classic.spi.ILoggingEvent;
 import ch.qos.logback.core.read.ListAppender;
+import com.nori.ai.integration.config.AiIntegrationAutoConfiguration;
 import com.nori.ai.integration.config.AiIntegrationProperties.BrowserCredential;
 import com.nori.ai.integration.observability.AiRequestLog;
 import com.nori.ai.integration.web.AiGatewayRelay;
@@ -123,7 +124,7 @@ class AiLogSafetyTest {
                             "gatewayRequestId=0f5f4155-cd17-4921-800d-d1b948dbb4a0", "stage=identity httpStatus=503 code=AUTH_UNAVAILABLE",
                             "stage=identity httpStatus=500 code=AUTH_RESULT_INVALID", "stage=sign httpStatus=500 code=SIGNING_FAILED",
                             "stage=relay httpStatus=409 code=REVIEW_CONFLICT", "stage=connect httpStatus=202 code=GATEWAY_UNAVAILABLE",
-                            "integrationVersion=1.0.7", "direction=browser-to-gateway");
+                            "integrationVersion=" + AiIntegrationAutoConfiguration.INTEGRATION_VERSION, "direction=browser-to-gateway");
                     for (String secret : List.of("SECRET_MARKER", "fixture_subject", "fixture-service-credential-never-log", assertion,
                             claims.get("dlg").asString(), claims.get("pdg").asString(), Files.readString(keys.properties().delegationKeyFile()),
                             PhaseTwoFixtures.JSON.readTree(Files.readString(keys.properties().actorPrivateJwkFile())).get("d").asString())) {
