@@ -1,159 +1,190 @@
 package com.nori.ai.integration;
 
-import static org.assertj.core.api.Assertions.*;
-import static org.awaitility.Awaitility.await;
-import com.nori.ai.integration.api.*;
-import com.nori.ai.integration.config.*;
+import static org.assertj.core.api.Assertions.assertThat;
+import com.nori.ai.integration.api.AiAccessDecisionProvider;
+import com.nori.ai.integration.api.AiRequestIdentity;
+import com.nori.ai.integration.api.AiRequestIdentityResolver;
+import com.nori.ai.integration.api.AiToolItem;
+import com.nori.ai.integration.api.AiToolRegistration;
+import com.nori.ai.integration.api.AiToolResult;
+import com.nori.ai.integration.config.AiIntegrationProperties;
+import com.nori.ai.integration.config.AiRuntimeResources;
 import com.nori.ai.integration.security.AiDelegationCodec;
-import com.nori.ai.integration.tool.*;
-import com.nori.ai.integration.web.*;
-import java.net.*;
-import java.nio.file.*;
-import java.time.*;
-import java.util.*;
-import java.util.concurrent.*;
-import org.junit.jupiter.api.*;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.TimeUnit;
+import org.junit.jupiter.api.Assumptions;
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.springframework.beans.factory.SmartInitializingSingleton;
 import org.springframework.boot.WebApplicationType;
 import org.springframework.boot.autoconfigure.EnableAutoConfiguration;
 import org.springframework.boot.builder.SpringApplicationBuilder;
 import org.springframework.boot.web.server.context.WebServerApplicationContext;
-import org.springframework.context.ConfigurableApplicationContext;
-import org.springframework.context.annotation.*;
+import org.springframework.context.annotation.Bean;
+import org.springframework.context.annotation.Configuration;
 import org.springframework.core.Ordered;
 import org.springframework.core.annotation.Order;
 import org.springframework.security.config.annotation.web.builders.HttpSecurity;
 import org.springframework.security.web.SecurityFilterChain;
+import tools.jackson.databind.json.JsonMapper;
 
 class AiPairedCancellationTest {
-    static final Set<String> PERMISSIONS=Set.of("EQP_READ","MODEL_READ","AI_LOG_READ","AI_TRACE_READ");
-    @TempDir Path directory;
-    static final class State {
-        final Map<String,java.util.concurrent.atomic.AtomicInteger> counts=new ConcurrentHashMap<>();
-        final Set<String> calls=ConcurrentHashMap.newKeySet();
-        final Map<String,Instant> deadlines=new ConcurrentHashMap<>();
-        final Map<String,CountDownLatch> blocked=new ConcurrentHashMap<>();
-        AiToolResult handle(AiToolCall call){calls.add(call.jobId());counts.computeIfAbsent(call.jobId(),ignored->new java.util.concurrent.atomic.AtomicInteger()).incrementAndGet();deadlines.put(call.jobId(),call.deadline());var release=blocked.get(call.jobId());if(release!=null)AiCallControlTest.ignoringInterrupt(release);return AiToolResultBoundaryTest.success();}
-    }
-    @Configuration(proxyBeanMethods=false) @EnableAutoConfiguration
+    static final Set<String> PERMISSIONS = Set.of("EQP_READ", "MODEL_READ");
+    @TempDir(cleanup = org.junit.jupiter.api.io.CleanupMode.ON_SUCCESS) Path directory;
+
+    @Configuration(proxyBeanMethods = false)
+    @EnableAutoConfiguration
     static class Host {
-        @Bean org.springframework.beans.factory.SmartInitializingSingleton noDatabase(AiRuntimeResources resources){return resources::verifyDatabaseNotUsed;}
-        @Bean AiRequestIdentityResolver resolver(){return request->{throw new IllegalStateException("내부 조회에서 현재 사용자 권한을 다시 읽으면 안 됩니다");};}
-        @Bean AiToolRegistration registration(State state){return AiToolRegistration.of("example.read",state::handle);}
-        @Bean @Order(Ordered.LOWEST_PRECEDENCE) SecurityFilterChain business(HttpSecurity http)throws Exception{return http.authorizeHttpRequests(auth->auth.anyRequest().denyAll()).build();}
-    }
-    static final class Pod implements AutoCloseable {
-        final State state=new State();
-        final ConfigurableApplicationContext context;
-        final AiIntegrationProperties properties;
-        final AiDelegationCodec codec;
-        final AiToolDispatcher dispatcher;
-        final AiCallControl control;
-        final AiInternalResponseWriter responses;
-        final AiRuntimeResources resources;
-        Pod(AiIntegrationProperties p){
-            properties=AiResourceBudgetTest.budget(p,100,20,1,3);
-            var values=new LinkedHashMap<String,Object>(AiResourceBudgetTest.settings(properties));String prefix="nori.ai.integration.";
-            values.put("server.address","127.0.0.1");values.put("server.port",0);values.put("logging.level.root","WARN");values.put("spring.main.banner-mode","off");
-            values.put(prefix+"enabled",true);values.put(prefix+"system-id",p.systemId());values.put(prefix+"issuer",p.issuer());values.put(prefix+"gateway-base-url",p.gatewayBaseUrl());
-            values.put(prefix+"service-token-file",p.serviceTokenFile().toString());values.put(prefix+"actor-private-jwk-file",p.actorPrivateJwkFile().toString());values.put(prefix+"gateway-token-file",p.gatewayTokenFile().toString());values.put(prefix+"delegation-key-file",p.delegationKeyFile().toString());
-            int i=0;for(String permission:new TreeSet<>(PERMISSIONS))values.put(prefix+"permission-codes["+(i++)+"]",permission);
-            values.put(prefix+"review-permission","EQP_READ");values.put(prefix+"tools[0].id","example.read");values.put(prefix+"tools[0].required-permissions[0]","EQP_READ");
-            context=new SpringApplicationBuilder(Host.class).web(WebApplicationType.SERVLET).properties(values).initializers(app->app.getBeanFactory().registerSingleton("fixtureState",state)).run();
-            codec=context.getBean(AiDelegationCodec.class);dispatcher=context.getBean(AiToolDispatcher.class);control=context.getBean(AiCallControl.class);responses=context.getBean(AiInternalResponseWriter.class);resources=context.getBean(AiRuntimeResources.class);
+        @Bean SmartInitializingSingleton noDatabase(AiRuntimeResources resources) { return resources::verifyDatabaseNotUsed; }
+        @Bean AiRequestIdentityResolver resolver() { return request -> new AiRequestIdentity(false, null, Set.of()); }
+        @Bean AiAccessDecisionProvider access() { return new Policy(); }
+        @Bean AiToolRegistration registration(Calls calls) {
+            return AiToolRegistration.of("example.read", call -> {
+                calls.subjects.add(call.subject());
+                if (call.subject().equals("after")) calls.waitForRelease();
+                return new AiToolResult(AiToolResult.Status.SUCCESS,
+                        List.of(new AiToolItem("row:1", "시험 자료", Map.of("value", "actual-java"), null)),
+                        List.of(), List.of(), new AiToolResult.RetentionMeta(List.of(), List.of()));
+            });
         }
-        String base(){return "http://127.0.0.1:"+((WebServerApplicationContext)context).getWebServer().getPort();}
-        @Override public void close(){state.blocked.values().forEach(CountDownLatch::countDown);await().atMost(Duration.ofSeconds(5)).until(resources::drained);context.close();}
-    }
-    /** 다른 저장소의 실제 G 클래스를 별도 classloader에서 쓰며 Spring 버전/전역 fixture를 섞지 않습니다. */
-    static final class Gateway implements AutoCloseable {
-        final URLClassLoader loader;final Object fixture;
-        Gateway(Path directory)throws Exception{
-            String raw=Files.readString(Path.of(System.getProperty("aigw.paired.classpathFile"))).lines().filter(line->line.startsWith("\"-Daigw.harness.classpath=")).findFirst().orElseThrow();
-            String value=raw.substring("\"-Daigw.harness.classpath=".length(),raw.length()-1).replace("\\\\","\\");
-            var urls=new ArrayList<URL>();for(String file:value.split(java.util.regex.Pattern.quote(java.io.File.pathSeparator)))urls.add(Path.of(file).toUri().toURL());
-            loader=new URLClassLoader(urls.toArray(URL[]::new),ClassLoader.getPlatformClassLoader());
-            // 두 Tomcat classloader가 JVM 전역 URL factory를 중복 등록하지 않게 시험 경계만 분리합니다.
-            loader.loadClass("org.apache.catalina.webresources.TomcatURLStreamHandlerFactory").getMethod("disable").invoke(null);
-            System.setProperty("aigw.pgBootstrapSha256",System.getProperty("aigw.paired.pgBootstrapSha256"));System.setProperty("aigw.flyway.sql.dir","flyway/sql");
-            System.setProperty("aigw.rootDir",System.getProperty("aigw.paired.root"));System.setProperty("aigw.pgTestImage",System.getProperty("aigw.paired.pgImage"));
-            fixture=loader.loadClass("com.nori.ai.gateway.app.job.ToolCallGateFixture").getConstructor().newInstance();Files.createDirectories(directory);try{call("open",new Class<?>[]{Path.class},directory);}catch(Exception|Error failure){try{call("close",new Class<?>[]{});loader.close();}catch(Exception cleanup){failure.addSuppressed(cleanup);}throw failure;}
+        @Bean @Order(Ordered.LOWEST_PRECEDENCE) SecurityFilterChain business(HttpSecurity http) throws Exception {
+            return http.authorizeHttpRequests(auth -> auth.anyRequest().denyAll()).build();
         }
-        Object call(String name,Class<?>[] types,Object... args)throws Exception{
-            var thread=Thread.currentThread();var previous=thread.getContextClassLoader();thread.setContextClassLoader(loader);
-            try{return fixture.getClass().getMethod(name,types).invoke(fixture,args);}
-            catch(java.lang.reflect.InvocationTargetException failure){var cause=failure.getCause();if(cause instanceof Exception exception)throw exception;if(cause instanceof Error error)throw error;throw failure;}
-            finally{thread.setContextClassLoader(previous);}
-        }
-        String base()throws Exception{return (String)call("baseUrl",new Class<?>[]{});}
-        String create(String actor,Pod pod)throws Exception{return (String)call("create",new Class<?>[]{String.class,String.class},actor,pod.codec.issue(actor,PERMISSIONS));}
-        String invoke(String job,String target,Path credential)throws Exception{return (String)call("invoke",new Class<?>[]{String.class,String.class,String.class,long.class},job,target,credential.toString(),10000L);}
-        void cancel(String job)throws Exception{assertThat(call("cancel",new Class<?>[]{String.class},job)).isEqualTo(true);}
-        @Override public void close(){try{call("close",new Class<?>[]{});loader.close();}catch(Exception failure){throw new IllegalStateException(failure);}}
     }
-    static final class DelayedQuery implements AutoCloseable {
-        final com.sun.net.httpserver.HttpServer server;
-        final ExecutorService thread=Executors.newSingleThreadExecutor();
-        final java.net.http.HttpClient client=java.net.http.HttpClient.newHttpClient();
-        final CountDownLatch arrived=new CountDownLatch(1),release=new CountDownLatch(1);
-        DelayedQuery(String target)throws Exception{
-            server=com.sun.net.httpserver.HttpServer.create(new InetSocketAddress("127.0.0.1",0),0);server.setExecutor(thread);
-            server.createContext(AiInternalQueryController.PATH,exchange->{
-                try{
-                    byte[] body=exchange.getRequestBody().readNBytes(AiInternalQueryController.MAX_REQUEST_BYTES+1);arrived.countDown();
-                    if(!release.await(5,TimeUnit.SECONDS))throw new java.io.IOException("fixture release timeout");
-                    var request=java.net.http.HttpRequest.newBuilder(URI.create(target+AiInternalQueryController.PATH)).timeout(Duration.ofSeconds(5));
-                    for(String name:List.of("Content-Type","Authorization","X-Request-Id","X-Actor-Subject","X-Delegation-Id","X-AI-Call-Id","X-AI-Call-Ticket"))request.header(name,exchange.getRequestHeaders().getFirst(name));
-                    var result=client.send(request.POST(java.net.http.HttpRequest.BodyPublishers.ofByteArray(body)).build(),java.net.http.HttpResponse.BodyHandlers.ofByteArray());
-                    exchange.getResponseHeaders().set("Content-Type","application/json");exchange.sendResponseHeaders(result.statusCode(),result.body().length);
-                    try(var output=exchange.getResponseBody()){output.write(result.body());}
-                }catch(InterruptedException interrupted){Thread.currentThread().interrupt();}
-                finally{exchange.close();}
-            });server.start();
+
+    static final class Calls {
+        final Set<String> subjects = ConcurrentHashMap.newKeySet();
+        final Path directory;
+
+        Calls(Path directory) { this.directory = directory; }
+
+        void waitForRelease() {
+            try { Files.createFile(directory.resolve("remote-received")); }
+            catch (java.io.IOException failure) { throw new java.io.UncheckedIOException(failure); }
+            org.awaitility.Awaitility.await().atMost(java.time.Duration.ofSeconds(8))
+                    .until(() -> Files.exists(directory.resolve("remote-release")));
         }
-        String base(){return "http://127.0.0.1:"+server.getAddress().getPort();}
-        @Override public void close(){release.countDown();server.stop(0);thread.shutdownNow();client.shutdownNow();}
     }
-    @Test void actualGatewayProducerAndDatabaseCancelWaitingQueryOnAnotherTcPodAndPreserveActualHandlerSlot()throws Exception{
-        Assumptions.assumeTrue(System.getProperty("aigw.paired.classpathFile")!=null,"실제 G classpath/고정 PG 입력을 주입하는 별도 paired 선택 시험입니다");
-        try(var gateway=new Gateway(directory.resolve("gateway"))){
-            var original=PhaseTwoFixtures.keys(directory.resolve("tc"),gateway.base(),AiIntegrationProperties.BrowserCredential.HEADER,new ArrayList<>(new TreeSet<>(PERMISSIONS))).properties();
-            Path credential=directory.resolve("gateway-token");Files.writeString(credential,UUID.randomUUID().toString());
-            var p=new AiIntegrationProperties(true,original.browserCredential(),"TC","tc-fixture",gateway.base(),original.serviceTokenFile(),original.actorPrivateJwkFile(),credential,original.delegationKeyFile(),original.permissionCodes(),"EQP_READ",List.of(new AiIntegrationProperties.Tool("example.read",List.of("EQP_READ"))));
-            try(var a=new Pod(p);var b=new Pod(p);var callers=Executors.newVirtualThreadPerTaskExecutor()){
-                Instant issued=Instant.now().truncatedTo(java.time.temporal.ChronoUnit.SECONDS).minusSeconds(175);
-                var oldCodec=new AiDelegationCodec(p,Clock.fixed(issued,ZoneOffset.UTC));String actor="near-expiry";
-                String expiring=(String)gateway.call("create",new Class<?>[]{String.class,String.class},actor,oldCodec.issue(actor,PERMISSIONS));
-                assertThat(gateway.invoke(expiring,a.base(),credential)).isEqualTo("SUCCESS:null");
-                Instant verifiedEnd=issued.plusSeconds(180);assertThat(a.state.deadlines.get(expiring)).isEqualTo(verifiedEnd);
-                assertThat(Instant.parse((String)gateway.call("callDeadline",new Class<?>[]{String.class},expiring))).isAfter(verifiedEnd);
-                assertThat(Instant.parse((String)gateway.call("startDeadline",new Class<?>[]{String.class},expiring))).isBeforeOrEqualTo(verifiedEnd);
-                String running=gateway.create("running-actor",b);var release=new CountDownLatch(1);b.state.blocked.put(running,release);
-                try{
-                    var first=callers.submit(()->gateway.invoke(running,b.base(),credential));await().atMost(Duration.ofSeconds(5)).until(()->b.state.calls.contains(running));
-                    String queued=gateway.create("waiting-actor",b);var waiting=callers.submit(()->gateway.invoke(queued,b.base(),credential));
-                    await().until(()->b.dispatcher.queuedCount()==1);assertThat(b.control.responseReservations()).isOne();gateway.cancel(queued);
-                    assertThat(waiting.get(5,TimeUnit.SECONDS)).isIn("TIMEOUT:TIMEOUT","SOURCE_UNAVAILABLE:SOURCE_UNAVAILABLE");assertThat(b.state.calls).doesNotContain(queued);await().until(()->b.dispatcher.queuedCount()==0&&b.responses.activeConnections()==1&&b.control.activeCalls()==1);
-                    String normal=gateway.create("other-pod-actor",a);assertThat(gateway.invoke(normal,a.base(),credential)).isEqualTo("SUCCESS:null");assertThat(a.state.calls).contains(normal);
-                    gateway.cancel(running);assertThat(first.get(5,TimeUnit.SECONDS)).isIn("TIMEOUT:TIMEOUT","SOURCE_UNAVAILABLE:SOURCE_UNAVAILABLE");
-                    assertThat(b.dispatcher.activeCount()).isOne();assertThat(b.control.responseReservations()).isOne();assertThat(b.resources.drained()).isFalse();await().until(()->b.responses.activeConnections()==0);
-                }finally{release.countDown();}
-                await().until(b.resources::drained);
-                String cancelled=gateway.create("cancel-before-arrival",b);gateway.cancel(cancelled);
-                assertThat(gateway.invoke(cancelled,b.base(),credential)).isEqualTo("SOURCE_UNAVAILABLE:SOURCE_UNAVAILABLE");assertThat(b.state.calls).doesNotContain(cancelled);
-                String delayed=gateway.create("late-first-arrival",b);
-                try(var proxy=new DelayedQuery(b.base())){
-                    var late=callers.submit(()->gateway.invoke(delayed,proxy.base(),credential));
-                    assertThat(proxy.arrived.await(5,TimeUnit.SECONDS)).isTrue();gateway.cancel(delayed);proxy.release.countDown();
-                    assertThat(late.get(5,TimeUnit.SECONDS)).isIn("TIMEOUT:TIMEOUT","SOURCE_UNAVAILABLE:SOURCE_UNAVAILABLE");
-                    assertThat(b.state.calls).doesNotContain(delayed);await().until(()->b.dispatcher.queuedCount()==0&&b.control.activeCalls()==0&&b.responses.activeConnections()==0);
+
+    static final class Policy implements AiAccessDecisionProvider {
+        final Map<UUID, Request> grants = new ConcurrentHashMap<>();
+        @Override public Contract contract(String tool) {
+            return tool.equals("example.read") ? new Contract("resource:string", "value:string", PERMISSIONS) : null;
+        }
+        @Override public Decision decide(Request request) {
+            UUID id = UUID.randomUUID();
+            if (request.purpose().sends()) grants.put(id, request);
+            return new Decision(Verdict.ALLOW, 1, id);
+        }
+        @Override public boolean consumeQuery(QueryUse use) {
+            var request = grants.get(use.decisionId());
+            return request != null && request.jobId().equals(use.jobId()) && request.subject().equals(use.subject())
+                    && request.permissionDigest().equals(use.permissionDigest()) && request.inputDigest().equals(use.inputDigest())
+                    && request.scopes().getFirst().resourceId().equals(use.arguments().get("resource"))
+                    && grants.remove(use.decisionId(), request);
+        }
+    }
+
+    @Test
+    void actualBrokerCancellationAndProtocol1UseTheRunningSpringHost() throws Exception {
+        Assumptions.assumeTrue(System.getenv("NORI_BROKER_TEST_APP_DSN") != null,
+                "격리 브로커 PostgreSQL 연결 정보를 주입합니다.");
+        Path broker = Path.of(System.getProperty("nori.broker.test.root"));
+        Path python = Path.of(System.getenv().getOrDefault("NORI_PAIRED_PYTHON",
+                broker.resolve(System.getProperty("os.name").startsWith("Windows") ? ".venv/Scripts/python.exe" : ".venv/bin/python").toString()));
+        assertThat(python).exists();
+        var calls = new Calls(directory);
+        Path credential = directory.resolve("broker-internal");
+        Files.writeString(credential, UUID.randomUUID().toString());
+        var original = PhaseTwoFixtures.keys(directory.resolve("keys"), "http://127.0.0.1:1",
+                AiIntegrationProperties.BrowserCredential.HEADER, PERMISSIONS.stream().sorted().toList()).properties();
+        var properties = new AiIntegrationProperties(true, original.browserCredential(), "system-a", "urn:broker-tests:system-a",
+                original.gatewayBaseUrl(), original.serviceTokenFile(), original.actorPrivateJwkFile(), credential,
+                original.delegationKeyFile(), PERMISSIONS.stream().sorted().toList(), "EQP_READ",
+                List.of(new AiIntegrationProperties.Tool("example.read", PERMISSIONS.stream().sorted().toList())));
+        var budget = AiResourceBudgetTest.budget(properties, 100, 20, 8, 0);
+        var protocol1 = new AiIntegrationProperties(true, budget.browserCredential(), budget.systemId(), budget.issuer(),
+                budget.gatewayBaseUrl(), budget.serviceTokenFile(), budget.actorPrivateJwkFile(), budget.gatewayTokenFile(),
+                budget.delegationKeyFile(), budget.permissionCodes(), budget.reviewPermission(), budget.tools(), budget.sse(),
+                budget.rpc(), budget.tool(), budget.database(), null,
+                new AiIntegrationProperties.Control(1, 1, 1, 65536, 212992, 4096, 2000));
+        var values = new LinkedHashMap<String, Object>(AiResourceBudgetTest.settings(budget));
+        values.put("nori.ai.integration.control.query-protocol-version", 1);
+        values.put("nori.ai.integration.runtime.relay-payload-sha256", AiRuntimeResources.payloadHash(protocol1));
+        String revision = "paired-" + UUID.randomUUID();
+        values.put("nori.ai.host.registration-revision", revision);
+        values.put("server.address", "127.0.0.1");
+        values.put("server.port", 0);
+        values.put("logging.level.root", "WARN");
+        values.put("spring.main.banner-mode", "off");
+        String prefix = "nori.ai.integration.";
+        values.put(prefix + "enabled", true);
+        values.put(prefix + "system-id", properties.systemId());
+        values.put(prefix + "issuer", properties.issuer());
+        values.put(prefix + "gateway-base-url", properties.gatewayBaseUrl());
+        values.put(prefix + "service-token-file", properties.serviceTokenFile());
+        values.put(prefix + "actor-private-jwk-file", properties.actorPrivateJwkFile());
+        values.put(prefix + "gateway-token-file", properties.gatewayTokenFile());
+        values.put(prefix + "delegation-key-file", properties.delegationKeyFile());
+        values.put(prefix + "permission-codes[0]", "EQP_READ");
+        values.put(prefix + "permission-codes[1]", "MODEL_READ");
+        values.put(prefix + "review-permission", "EQP_READ");
+        values.put(prefix + "tools[0].id", "example.read");
+        values.put(prefix + "tools[0].required-permissions[0]", "EQP_READ");
+        values.put(prefix + "tools[0].required-permissions[1]", "MODEL_READ");
+        try (var context = new SpringApplicationBuilder(Host.class).web(WebApplicationType.SERVLET).properties(values)
+                .initializers(app -> app.getBeanFactory().registerSingleton("fixtureCalls", calls)).run()) {
+            int port = ((WebServerApplicationContext) context).getWebServer().getPort();
+            var codec = context.getBean(AiDelegationCodec.class);
+            Path delegations = directory.resolve("delegations.json");
+            Files.writeString(delegations, JsonMapper.builder().build().writeValueAsString(Map.of(
+                    "before", codec.issue("before", PERMISSIONS), "after", codec.issue("after", PERMISSIONS),
+                    "healthy", codec.issue("healthy", PERMISSIONS))));
+            String legacyPath = System.getenv("NORI_LEGACY_STARTER_JAR");
+            String selection = legacyPath == null ? "java_protocol1" : "java_protocol1 or legacy_protocol1";
+            var check = new ProcessBuilder(python.toString(), "-m", "pytest", "-q",
+                    "tests/integration/test_host_protocol1.py", "-k", selection).directory(broker.toFile())
+                    .redirectErrorStream(true).redirectOutput(directory.resolve("paired-output.log").toFile());
+            check.environment().put("NORI_PAIRED_REGISTRATION_REVISION", revision);
+            check.environment().put("NORI_PAIRED_HOST_URL", "http://127.0.0.1:" + port);
+            check.environment().put("NORI_PAIRED_CREDENTIAL", credential.toString());
+            check.environment().put("NORI_PAIRED_DELEGATIONS", delegations.toString());
+            check.environment().put("NORI_PAIRED_MARKERS", directory.toString());
+            if (legacyPath != null) {
+                Path official = Path.of(legacyPath);
+                assertThat(AiAccessDecisionProvider.digestOf(Files.readAllBytes(official)))
+                        .isEqualTo("5a4188fc8c2c9c8645a8f04d2113535566593f7e608f88721fbd535f99a4f4b0");
+                var launch = new java.util.ArrayList<String>();
+                launch.add(official.toString());
+                for (String entry : System.getProperty("ai.integration.test.classpath")
+                        .split(java.util.regex.Pattern.quote(java.io.File.pathSeparator))) {
+                    String normalized = entry.replace('\\', '/');
+                    if (normalized.endsWith("/ai-integration-spring-boot-starter/build/classes/java/main")
+                            || normalized.endsWith("/ai-integration-spring-boot-starter/build/resources/main")
+                            || normalized.contains("ai-integration-spring-boot-starter-1.0.8")) continue;
+                    launch.add(entry);
                 }
-                String lost=gateway.create("old-attempt",a);gateway.call("loseOwner",new Class<?>[]{String.class},lost);
-                assertThat(gateway.invoke(lost,a.base(),credential)).isEqualTo("SOURCE_UNAVAILABLE:SOURCE_UNAVAILABLE");assertThat(a.state.calls).doesNotContain(lost);
-                String same=gateway.create("two-tool-calls",a);var one=callers.submit(()->gateway.invoke(same,a.base(),credential));var two=callers.submit(()->gateway.invoke(same,a.base(),credential));
-                assertThat(one.get(5,TimeUnit.SECONDS)).isEqualTo("SUCCESS:null");assertThat(two.get(5,TimeUnit.SECONDS)).isEqualTo("SUCCESS:null");assertThat(a.state.counts.get(same)).hasValue(2);
-                await().until(()->a.resources.drained()&&b.resources.drained());System.out.println("P07_PAIRED actualGProducer=true actualGJobCancel=true actualPg=true tcPods=2 queuedHandler=0 actualFinallyHeld=true");
+                Path javaArguments = directory.resolve("legacy-java.args");
+                String classpath = String.join(java.io.File.pathSeparator, launch).replace("\\", "\\\\");
+                Files.writeString(javaArguments, "-cp\n\"" + classpath + "\"\n" + Phase3LegacyHost.class.getName() + "\n");
+                check.environment().put("NORI_LEGACY_JAVA_ARGS", javaArguments.toString());
+                check.environment().put("NORI_LEGACY_ACTOR_JWK", original.actorPrivateJwkFile().toString());
+                check.environment().put("NORI_LEGACY_DELEGATION_KEY", original.delegationKeyFile().toString());
             }
+            check.command().add("--tb=short");
+            var process = check.start();
+            try {
+                assertThat(process.waitFor(legacyPath == null ? 55 : 100, TimeUnit.SECONDS)).isTrue();
+                assertThat(process.exitValue()).as("브로커 pytest 결과 %s", directory.resolve("paired-output.log")).isZero();
+                assertThat(calls.subjects).containsExactlyInAnyOrder("after", "healthy");
+            } finally { if (process.isAlive()) process.destroy(); }
         }
     }
 }

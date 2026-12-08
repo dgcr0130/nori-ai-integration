@@ -11,6 +11,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import org.springframework.beans.factory.annotation.Value;
+import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.boot.SpringApplication;
 import org.springframework.boot.autoconfigure.SpringBootApplication;
 import org.springframework.context.annotation.Bean;
@@ -22,6 +23,7 @@ import org.springframework.security.web.SecurityFilterChain;
 
 @SpringBootApplication
 public class HeaderExampleApplication {
+    @org.springframework.boot.autoconfigure.condition.ConditionalOnProperty(name = "example.retention-enabled", havingValue = "false", matchIfMissing = true)
     @org.springframework.context.annotation.Bean
     org.springframework.beans.factory.SmartInitializingSingleton exampleResourceVerification(com.nori.ai.integration.config.AiRuntimeResources resources) {
         return resources::verifyDatabaseNotUsed;
@@ -37,7 +39,8 @@ public class HeaderExampleApplication {
                         .requestMatchers("/", "/index.html", "/host.js", "/error").permitAll().anyRequest().denyAll()).build();
     }
 
-    @Bean AiRequestIdentityResolver identityResolver(@Value("${example.login-token}") String token) {
+    @Bean AiRequestIdentityResolver identityResolver(@Value("${example.login-token}") String token,
+            ObjectProvider<HeaderRetention.RetentionStore> store) {
         if (token.isBlank() || token.chars().anyMatch(Character::isWhitespace)) {
             throw new IllegalStateException("예제 로그인 토큰 형식을 확인해 주세요.");
         }
@@ -47,7 +50,8 @@ public class HeaderExampleApplication {
             if (authorization == null || !MessageDigest.isEqual(expected, authorization.getBytes(StandardCharsets.UTF_8))) {
                 return new AiRequestIdentity(false, null, Set.of());
             }
-            return new AiRequestIdentity(true, "reader_1", Set.of("DEMO_READ"));
+            var current = store.getIfAvailable();
+            return new AiRequestIdentity(true, "reader_1", current == null ? Set.of("DEMO_READ") : current.permissions("reader_1"));
         };
     }
 

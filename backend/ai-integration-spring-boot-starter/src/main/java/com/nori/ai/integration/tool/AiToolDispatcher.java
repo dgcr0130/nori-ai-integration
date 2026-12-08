@@ -63,7 +63,12 @@ public final class AiToolDispatcher implements AutoCloseable {
             if(Thread.currentThread().isInterrupted() || !clock.instant().isBefore(deadline)) throw new Expired();
             if(control!=null)try{control.assertLive();}catch(Failure denied){throw new ControlDenied(denied);}
             handlers.incrementAndGet();
-            try{return new Completed(handler.handle(call.apply(observed)),observed);}
+            try {
+                AiToolCall input;
+                try { input = call.apply(observed); }
+                catch (Failure denied) { throw new ControlDenied(denied); }
+                return new Completed(handler.handle(input), observed);
+            }
             finally{handlers.decrementAndGet();}
             }catch(ControlDenied denied){started.completeExceptionally(denied);throw denied;}finally{if(control!=null)control.executionFinished();}
         }); } catch(RejectedExecutionException busy) { throw new Failure(429,"SOURCE_BUSY","handler"); }

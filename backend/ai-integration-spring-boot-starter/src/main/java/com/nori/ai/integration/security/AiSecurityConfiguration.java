@@ -1,6 +1,10 @@
 package com.nori.ai.integration.security;
 
 import com.nori.ai.integration.api.AiRequestIdentityResolver;
+import com.nori.ai.integration.api.AiAccessDecisionProvider;
+import com.nori.ai.integration.web.AiAccessDecisionController;
+import org.springframework.beans.factory.ObjectProvider;
+import org.springframework.beans.factory.annotation.Value;
 import com.nori.ai.integration.api.AiToolRegistration;
 import com.nori.ai.integration.config.AiIntegrationProperties;
 import com.nori.ai.integration.config.AiRuntimeResources;
@@ -63,16 +67,29 @@ public class AiSecurityConfiguration {
     @Bean AiInternalResponseWriter aiInternalResponseWriter(AiRuntimeResources resources){return new AiInternalResponseWriter(resources,Clock.systemUTC());}
     @Bean AiToolEnvelopeAssembler aiToolEnvelopeAssembler() { return new AiToolEnvelopeAssembler(); }
     @Bean AiInternalQueryController aiInternalQueryController(AiIntegrationProperties properties, AiDelegationCodec codec,
-            AiToolDispatcher dispatcher, AiToolEnvelopeAssembler assembler, List<AiToolRegistration> registrations,AiCallControl control,AiInternalResponseWriter responses) {
-        return new AiInternalQueryController(properties, codec, dispatcher, assembler, registrations, Clock.systemUTC(),control,responses);
+            AiToolDispatcher dispatcher, AiToolEnvelopeAssembler assembler, List<AiToolRegistration> registrations,AiCallControl control,AiInternalResponseWriter responses,
+            AiAccessDecisionController access) {
+        return new AiInternalQueryController(properties, codec, dispatcher, assembler, registrations, Clock.systemUTC(), control, responses, access);
+    }
+
+    @Bean AiAccessDecisionController aiAccessDecisionController(AiIntegrationProperties properties, AiDelegationCodec codec,
+            AiActorSigner actors, ObjectProvider<AiAccessDecisionProvider> provider, List<AiToolRegistration> registrations,
+            @Value("${nori.ai.host.registration-revision:}") String registrationRevision) {
+        return new AiAccessDecisionController(properties, codec, actors, provider.getIfAvailable(), registrations, Clock.systemUTC(), registrationRevision);
     }
 
     @Bean
     @Order(INTERNAL_ORDER)
-    SecurityFilterChain aiInternalSecurityFilterChain(HttpSecurity http, AiInternalQueryController controller) throws Exception {
-        Filter endpoint = (input, output, chain) -> controller.handle((HttpServletRequest) input, (HttpServletResponse) output);
+    SecurityFilterChain aiInternalSecurityFilterChain(HttpSecurity http, AiInternalQueryController controller,
+            AiAccessDecisionController access) throws Exception {
+        Filter endpoint = (input, output, chain) -> {
+            var request = (HttpServletRequest) input;
+            var response = (HttpServletResponse) output;
+            if (AiBrowserController.path(request).equals(AiAccessDecisionController.PATH)) access.handle(request, response);
+            else controller.handle(request, response);
+        };
         return http.securityMatcher(request -> request.getMethod().equals("POST")
-                        && AiBrowserController.path(request).equals(AiInternalQueryController.PATH))
+                        && Set.of(AiInternalQueryController.PATH, AiAccessDecisionController.PATH).contains(AiBrowserController.path(request)))
                 .sessionManagement(session -> session.sessionCreationPolicy(SessionCreationPolicy.STATELESS))
                 .requestCache(cache -> cache.disable()).securityContext(context -> context.disable())
                 .csrf(csrf -> csrf.disable()).headers(headers -> headers.cacheControl(cache -> cache.disable()))

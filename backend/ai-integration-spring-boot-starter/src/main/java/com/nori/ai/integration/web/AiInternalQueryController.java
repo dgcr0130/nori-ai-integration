@@ -43,7 +43,7 @@ public final class AiInternalQueryController {
     private static final Set<String> FIELDS = Set.of("version", "systemId", "jobId", "toolId", "subject",
             "delegationId", "permissionDigest", "arguments", "targets", "deadline");
     private static final Set<String> STRINGS = Set.of("version", "systemId", "jobId", "toolId", "subject", "delegationId", "permissionDigest", "deadline");
-    private static final JsonMapper JSON = JsonMapper.builder().enable(StreamReadFeature.STRICT_DUPLICATE_DETECTION)
+    static final JsonMapper JSON = JsonMapper.builder().enable(StreamReadFeature.STRICT_DUPLICATE_DETECTION)
             .enable(DeserializationFeature.FAIL_ON_TRAILING_TOKENS).build();
     private final AiIntegrationProperties properties;
     private final AiDelegationCodec codec;
@@ -55,6 +55,7 @@ public final class AiInternalQueryController {
     private final String gatewayCredential;
     private final AiCallControl control;
     private final AiInternalResponseWriter responses;
+    private final AiAccessDecisionController access;
 
     public AiInternalQueryController(AiIntegrationProperties properties, AiDelegationCodec codec,
             AiToolDispatcher dispatcher, AiToolEnvelopeAssembler assembler, List<AiToolRegistration> handlers, Clock clock) {
@@ -62,6 +63,12 @@ public final class AiInternalQueryController {
     }
     public AiInternalQueryController(AiIntegrationProperties properties,AiDelegationCodec codec,AiToolDispatcher dispatcher,
             AiToolEnvelopeAssembler assembler,List<AiToolRegistration> handlers,Clock clock,AiCallControl control,AiInternalResponseWriter responses){
+        this(properties, codec, dispatcher, assembler, handlers, clock, control, responses, null);
+    }
+    public AiInternalQueryController(AiIntegrationProperties properties, AiDelegationCodec codec, AiToolDispatcher dispatcher,
+            AiToolEnvelopeAssembler assembler, List<AiToolRegistration> handlers, Clock clock, AiCallControl control,
+            AiInternalResponseWriter responses, AiAccessDecisionController access) {
+        this.access = access;
         this.control=control;this.responses=responses;
         this.properties = properties; this.codec = codec; this.dispatcher = dispatcher; this.assembler = assembler; this.clock = clock;
         var registered = new LinkedHashMap<String, AiToolRegistration>();
@@ -95,7 +102,8 @@ public final class AiInternalQueryController {
         try {
             if (!authenticated) throw new Failure(401, "SERVICE_AUTH_INVALID", "delegate");
             validateBody(request, bytes, body);
-            if (!body.get("version").asString().equals(control==null?"1":Integer.toString(properties.control().queryProtocolVersion()))) throw input();
+            String version = body.get("version").asString();
+            if (!version.equals(control == null ? "1" : Integer.toString(properties.control().queryProtocolVersion()))) throw input();
             if (!body.get("systemId").asString().equals(properties.systemId())) throw denied();
             equalHeader(request, "X-Request-Id", body.get("jobId").asString());
             equalHeader(request, "X-Actor-Subject", body.get("subject").asString());
@@ -116,13 +124,18 @@ public final class AiInternalQueryController {
             Map<String, Object> arguments = object(body.get("arguments"));
             // 인증·입력/위임의 기존 오류 우선순위를 보존한 뒤 정상 조회의 연결 자리를 확보합니다.
             if(responses!=null)reservation=responses.reserve(request);
-            if(control!=null&&properties.control().queryProtocolVersion()==2)callControl=control.register(singleHeader(request,"X-AI-Call-Id"),singleHeader(request,"X-AI-Call-Ticket"),
+            if(control!=null&&version.equals("2"))callControl=control.register(singleHeader(request,"X-AI-Call-Id"),singleHeader(request,"X-AI-Call-Ticket"),
                     java.util.HexFormat.of().formatHex(hash(bytes)),gatewayCredential,end);
             AiCallControl.Handle owned=callControl;
             java.util.function.Supplier<AiToolEnvelopeAssembler.Response> work=()->{
                 try{
                     var completed=dispatcher.execute(handler.handler(),end,observed->{
                         observedAt.set(observed);
+                        if (access != null) {
+                            var approvals = Collections.list(request.getHeaders("X-Nori-AI-Approval"));
+                            access.consumeQuery(approvals.size() == 1 ? approvals.getFirst() : null, properties.systemId(),
+                                    id.jobId(), body.get("subject").asString(), pdg, toolId, bytes, arguments, targets, end);
+                        }
                         return new AiToolCall(properties.systemId(),id.jobId(),toolId,body.get("subject").asString(),
                                 delegation.permissions(),arguments,targets,end,observed);
                     },owned);
@@ -169,12 +182,12 @@ public final class AiInternalQueryController {
     private static String singleHeader(HttpServletRequest request,String name){
         var values=Collections.list(request.getHeaders(name));if(values.size()!=1)throw input();return values.getFirst();
     }
-    private static byte[] hash(String value) {return hash(value.getBytes(StandardCharsets.UTF_8));}
+    static byte[] hash(String value) {return hash(value.getBytes(StandardCharsets.UTF_8));}
     private static byte[] hash(byte[] value) {
         try { return MessageDigest.getInstance("SHA-256").digest(value); }
         catch (NoSuchAlgorithmException failure) { throw new IllegalStateException("SHA-256을 사용할 수 없습니다."); }
     }
-    private static JsonNode parse(byte[] bytes) {
+    static JsonNode parse(byte[] bytes) {
         if (bytes.length > MAX_REQUEST_BYTES) return null;
         try {
             String text = StandardCharsets.UTF_8.newDecoder().onMalformedInput(CodingErrorAction.REPORT)
@@ -196,7 +209,7 @@ public final class AiInternalQueryController {
         for (String name : STRINGS) if (!body.get(name).isString()) throw input();
         // 객체 내용과 targets의 상세 형식은 위임·도구 검사 뒤의 7단계가 소유한다.
     }
-    private static void equalHeader(HttpServletRequest request, String name, String expected) {
+    static void equalHeader(HttpServletRequest request, String name, String expected) {
         var values = Collections.list(request.getHeaders(name));
         if (values.size() != 1 || !values.getFirst().equals(expected)) throw input();
     }
@@ -211,7 +224,7 @@ public final class AiInternalQueryController {
         }
         return List.copyOf(result);
     }
-    private static Instant deadline(String value) {
+    static Instant deadline(String value) {
         if (!value.matches("[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\\.[0-9]{1,9})?Z")) throw input();
         try { return Instant.parse(value); }
         catch (DateTimeParseException invalid) { throw input(); }

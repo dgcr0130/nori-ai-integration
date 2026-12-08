@@ -6,9 +6,12 @@ plugins {
 
 java { toolchain { languageVersion.set(JavaLanguageVersion.of(21)) } }
 dependencies {
-    implementation("com.nori.ai:ai-integration-spring-boot-starter:1.0.7")
+    implementation("com.nori.ai:ai-integration-spring-boot-starter:1.0.8-phase3.1")
     implementation("org.springframework.boot:spring-boot-starter-webmvc")
     implementation("org.springframework.boot:spring-boot-starter-security")
+    implementation("org.springframework:spring-jdbc")
+    implementation("com.zaxxer:HikariCP")
+    runtimeOnly("org.postgresql:postgresql")
     testImplementation("org.springframework.boot:spring-boot-starter-test")
     testRuntimeOnly("org.junit.platform:junit-platform-launcher")
 }
