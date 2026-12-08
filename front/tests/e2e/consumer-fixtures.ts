@@ -2,11 +2,14 @@ import { expect } from '@playwright/test'
 import { spawn, type ChildProcess } from 'node:child_process'
 import { createHash, createPublicKey, generateKeyPairSync, randomBytes, randomUUID, verify } from 'node:crypto'
 import { createServer, type IncomingHttpHeaders, type Server } from 'node:http'
+import { readFileSync } from 'node:fs'
 import { lstat, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { startProxy } from '../../../examples/header-app/proxy.mjs'
 import { object, text } from '../../src/api'
+const manifest = object(JSON.parse(readFileSync(new URL('../../package.json', import.meta.url), 'utf8')))
+export const candidateVersion = process.env.NORI_AI_CANDIDATE_VERSION ?? text(manifest.version)
 
 export interface ConsumerRequest { method: string; path: string; body: string; headers: IncomingHttpHeaders }
 export class ConsumerApp {
@@ -110,7 +113,9 @@ export class ConsumerApp {
     const address = this.gateway.address()
     if (!address || typeof address === 'string') throw new Error('Gateway 대역 주소 오류')
     const module = resolve(process.cwd(), `../examples/${this.mode}-app`)
-    const child = spawn('java', ['-jar', join(module, `build/libs/${this.mode}-app-1.0.8-phase4.1.jar`), '--server.port=0'], {
+    const path = process.env[`NORI_AI_CANDIDATE_${this.mode.toUpperCase()}_JAR`]
+      ?? join(module, `build/libs/${this.mode}-app-${candidateVersion}.jar`)
+    const child = spawn('java', ['-jar', resolve(path), '--server.port=0'], {
       windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'], env: { ...process.env,
         EXAMPLE_GATEWAY_URL: `http://127.0.0.1:${address.port}`, EXAMPLE_SERVICE_TOKEN_FILE: join(this.directory, 'service'),
         EXAMPLE_GATEWAY_TOKEN_FILE: join(this.directory, 'gateway'), EXAMPLE_ACTOR_JWK_FILE: join(this.directory, 'actor'),

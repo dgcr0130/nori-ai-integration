@@ -2,5 +2,5 @@ plugins { base }
 
 allprojects {
     group = "com.nori.ai"
-    version = "1.0.8-phase4.1"
+    version = "1.0.8-phase6.2"
 }

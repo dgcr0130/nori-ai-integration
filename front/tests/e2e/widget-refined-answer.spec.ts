@@ -31,7 +31,7 @@ test('A-UI2 종결 결과 대기·실패는 완료 장식 없이 조회 상태�
   } finally { release() }
 })
 
-test('A 완료 답변은 본문·의견 진입점만 표시하고 생성 인용만 투영한다', async ({ page, context, backend }) => {
+test('A 완료 답변은 본문과 함께 허용된 참고 자료와 의견을 표시한다', async ({ page, context, backend }) => {
   await login(context, backend); await openWidget(page, backend)
   const jobId = await send(page, backend)
   await page.route(`**/v1/analyses/${jobId}`, route => route.fulfill({ json: {
@@ -46,9 +46,62 @@ test('A 완료 답변은 본문·의견 진입점만 표시하고 생성 인용�
   const answer = page.getByRole('region', { name: '답변', exact: true })
   await expect(answer.locator('.answer-text')).toHaveText('배열 [1], 포트 6100, 버전 26.07.11.0000입니다.\n\n직접 표\n값: 6100')
   await expect(answer.locator('summary')).toHaveText(['의견 남기기'])
+  await expect(answer.getByRole('button', { name: '[1] 안내' })).toHaveAttribute('aria-expanded', 'false')
   await expect(answer.getByRole('button', { name: '도움이 됨', exact: true })).toBeHidden()
   await expect(page.getByRole('region', { name: '질문 진행', exact: true })).toHaveCount(0)
   expect(backend.apiRequests.filter(row => /evidence|export/.test(row.path))).toHaveLength(0)
+})
+
+test('접었다 다시 펼친 근거에는 두 번째 요청의 본문만 표시한다', async ({ page, context, backend }) => {
+  await login(context, backend); await openWidget(page, backend)
+  const jobId = await send(page, backend)
+  const result = { jobId, jobStatus: 'SUCCEEDED', result: { payload: { answer: {
+    kind: 'ANSWER', text: '보호 본문', sentences: [],
+    citations: [{ number: 1, evidenceId: 'same-source', sourceType: 'DOCUMENT', title: '보호 제목' }],
+  } } } }
+  await page.route(`**/analyses/${jobId}`, route => route.fulfill({ json: result }))
+  let release = () => {}, started = false
+  const held = new Promise<void>(resolve => { release = resolve })
+  const source = `**/analyses/${jobId}/evidence/same-source/source`
+  await page.route(source, route => route.fulfill({ json: { maskedText: '현재 근거 본문' } }))
+  await page.route(source, async route => {
+    started = true; await held
+    await route.fulfill({ json: { maskedText: '늦게 도착한 근거 본문' } })
+  }, { times: 1 })
+  try {
+    backend.event(jobId, 'job.completed', '2')
+    const button = page.getByRole('button', { name: '[1] 보호 제목' })
+    await button.click(); await expect.poll(() => started).toBe(true)
+    await button.click(); await expect(button).toHaveAttribute('aria-expanded', 'false')
+    await button.click(); await expect(page.getByText('현재 근거 본문', { exact: true })).toBeVisible()
+    const late = page.waitForResponse(response => response.url().endsWith('/same-source/source'))
+    release(); await late
+    await expect(page.getByText('늦게 도착한 근거 본문', { exact: true })).toHaveCount(0)
+    await expect(page.getByText('현재 근거 본문', { exact: true })).toBeVisible()
+  } finally { release() }
+})
+
+test('후속 Job 진행 중 이전 근거가 철회되면 즉시 그 답변과 제목을 지운다', async ({ page, context, backend }) => {
+  await login(context, backend); await openWidget(page, backend)
+  const jobId = await send(page, backend)
+  const result = { jobId, jobStatus: 'SUCCEEDED', result: { payload: { answer: {
+    kind: 'ANSWER', text: '철회 대상 답변', sentences: [],
+    citations: [{ number: 1, evidenceId: 'withdrawn', sourceType: 'DOCUMENT', title: '철회 대상 제목' }],
+  } } } }
+  let revoked = false
+  await page.route(`**/analyses/${jobId}`, route => route.fulfill({ json: revoked
+    ? { jobId, jobStatus: 'SUCCEEDED', resultAccess: 'DENIED' } : result }))
+  await page.route(`**/analyses/${jobId}/evidence/withdrawn/source`, route => route.fulfill({ status: 404 }))
+  backend.event(jobId, 'job.completed', '2')
+  const button = page.getByRole('button', { name: '[1] 철회 대상 제목' })
+  await expect(button).toBeVisible()
+  await send(page, backend, '후속 질문')
+  revoked = true
+  await button.click()
+  await expect(page.getByText('결과를 읽을 권한이 없습니다.')).toBeVisible()
+  await expect(button).toHaveCount(0)
+  await expect(page.getByText('철회 대상 답변')).toHaveCount(0)
+  await expect(page.getByRole('region', { name: '질문 진행' })).toBeVisible()
 })
 
 for (const body of ['일부 자료를 확인할 수 없습니다.', '최신 자료가 아닐 수 있습니다.', '서로 맞지 않는 자료가 있어 하나로 확정할 수 없습니다.', '확인한 내용만 답변합니다.']) {

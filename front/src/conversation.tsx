@@ -62,13 +62,16 @@ export function displayAnswer(answer: Record<string, unknown>): string {
 
 export function resultView(value: unknown): Result {
   const root = object(value)
+  if (root.resultAccess === 'DENIED') {
+    return { jobId: text(root.jobId), jobStatus: text(root.jobStatus), denied: true, answer: null }
+  }
   const result = root.result === null || root.result === undefined ? null : object(root.result)
   const payload = result === null ? null : object(result.payload)
   const answer = payload?.answer === undefined || payload.answer === null ? null : object(payload.answer)
   const clarification = result?.clarification === undefined || result.clarification === null ? null : object(result.clarification)
   const scenarioKind = Array.isArray(clarification?.fields) && clarification.fields.includes('scenarioKind')
   return {
-    jobId: text(root.jobId), jobStatus: text(root.jobStatus), denied: root.resultAccess === 'DENIED',
+    jobId: text(root.jobId), jobStatus: text(root.jobStatus), denied: false,
     clarification: scenarioKind ? '말씀하신 시나리오가 모델 Message Flow, 실행한 데모, 배포 절차 중 어느 것인지 알려 주세요.' : null,
     unsupported: result?.status === 'UNSUPPORTED' || payload?.status === 'UNSUPPORTED',
     diagnostics: coverageDiagnostics(payload?.coverage),
@@ -119,6 +122,7 @@ export class ConversationModel {
   private eventJob = ''
   private readonly eventIds = new Set<string>()
   private sourceRevision = 0
+  private readonly sourceRequests = new Map<string, symbol>()
   private reviewRevision = 0
   private validation: Promise<void> | null = null
   private sessionFlight: { generation: number; promise: Promise<boolean>; controller: AbortController; commandOwned: boolean } | null = null
@@ -732,31 +736,63 @@ export class ConversationModel {
   /** 참고 자료 항목을 그 자리에서 펼치거나 접는다. 여러 항목을 함께 열 수 있다. */
   toggleEvidence = (jobId: string, evidenceId: string): Promise<void> => this.userTask(async () => {
     const key = sourceKey(jobId, evidenceId)
-    if (key in this.state.sources) { this.update({ sources: without(this.state.sources, key) }); return }
+    if (key in this.state.sources) {
+      this.sourceRequests.delete(key)
+      this.update({ sources: without(this.state.sources, key) })
+      return
+    }
     const revision = this.sourceRevision
+    const request = Symbol(key)
+    this.sourceRequests.set(key, request)
+    const current = () => revision === this.sourceRevision && this.sourceRequests.get(key) === request
+    const refresh = async () => {
+      if (!current()) return
+      this.clearSources()
+      const conversationRevision = this.conversationRevision, generation = this.generation
+      const currentMessage = (message: Message) => typeof message.content !== 'string' && message.content.jobId === jobId
+      const replaceResult = (result: Result) => this.update({
+        messages: this.state.messages.map(message => currentMessage(message) ? { ...message, content: result } : message),
+        ...(result.denied ? { feedback: without(this.state.feedback, jobId) } : {}),
+      })
+      const prior = this.state.messages.find(currentMessage)?.content
+      if (prior === undefined || typeof prior === 'string') return
+      replaceResult({ jobId, jobStatus: prior.jobStatus, denied: true, answer: null })
+      try {
+        const result = resultView(await this.request(`/v1/analyses/${encodeURIComponent(jobId)}`))
+        if (this.conversationRevision === conversationRevision && this.generation === generation && !this.disposed) replaceResult(result)
+      } catch (error) {
+        if (error instanceof ApiFailure && (error.status === 404 || error.status === 403)) return
+        throw error
+      }
+    }
     this.update({ sources: { ...this.state.sources, [key]: null } })
     try {
       const source = object(await this.request(`/v1/analyses/${encodeURIComponent(jobId)}/evidence/${encodeURIComponent(evidenceId)}/source`))
-      if (source.resultAccess === 'DENIED') { this.clearSources(); this.update({ notice: '근거를 읽을 권한이 없습니다.' }); return }
+      if (source.resultAccess === 'DENIED') { await refresh(); return }
       // 그 사이 비우거나 접은 항목은 늦게 도착한 본문으로 되살리지 않는다.
-      if (revision === this.sourceRevision && key in this.state.sources) this.update({ sources: { ...this.state.sources, [key]: text(source.maskedText) } })
+      if (current()) this.update({ sources: { ...this.state.sources, [key]: text(source.maskedText) } })
     } catch (error) {
-      if (revision === this.sourceRevision) this.update({ sources: without(this.state.sources, key) })
+      if (!current()) return
+      if (error instanceof ApiFailure && (error.status === 404 || error.status === 403)) { await refresh(); return }
+      this.update({ sources: without(this.state.sources, key) })
       throw error
+    } finally {
+      if (this.sourceRequests.get(key) === request) this.sourceRequests.delete(key)
     }
   })
 }
 
 function sourceKey(jobId: string, evidenceId: string): string { return `${jobId}/${evidenceId}` }
 
-function without(sources: Record<string, string | null>, key: string): Record<string, string | null> {
+function without<T>(sources: Record<string, T>, key: string): Record<string, T> {
   const rest = { ...sources }
   delete rest[key]
   return rest
 }
 
 export function AnswerView({ result, model }: { result: Result; model: ConversationModel }) {
-  const blocked = model.snapshot().validating || model.snapshot().blocked || !model.snapshot().ready
+  const state = model.snapshot()
+  const blocked = state.validating || state.blocked || !state.ready
   if (result.denied) return <p>결과를 읽을 권한이 없습니다.</p>
   if (result.unsupported) return <p>이 요청은 현재 AI의 실행 지원 범위에 포함되지 않습니다.</p>
   const exceptional = ['FAILED', 'CANCELLED', 'TIMED_OUT'].includes(result.jobStatus)
@@ -771,7 +807,20 @@ export function AnswerView({ result, model }: { result: Result; model: Conversat
     {!exceptional && partial && !partialInBody && <p className="muted">일부 자료를 확인할 수 없습니다.</p>}
     {result.answer && <>
       <p className="answer-text">{result.answer.text}</p>
-      <Feedback blocked={blocked} draft={model.snapshot().feedback[result.jobId] ?? emptyFeedback()}
+      {!!result.answer.citations.length && <section className="sources" aria-label="참고 자료">
+        <ul className="source-list">{result.answer.citations.map(citation => {
+          const key = sourceKey(result.jobId, citation.evidenceId)
+          const expanded = key in state.sources
+          return <li key={citation.number}>
+            <button type="button" disabled={blocked} aria-expanded={expanded}
+              onClick={() => void model.toggleEvidence(result.jobId, citation.evidenceId)}>
+              [{citation.number}] {citation.title ?? '출처'}
+            </button>
+            {expanded && <p>{state.sources[key] ?? '근거를 불러오고 있습니다.'}</p>}
+          </li>
+        })}</ul>
+      </section>}
+      <Feedback blocked={blocked} draft={state.feedback[result.jobId] ?? emptyFeedback()}
         change={comment => model.changeFeedback(result.jobId, comment)} submit={rating => void model.feedback(result.jobId, rating)} />
     </>}
   </section>

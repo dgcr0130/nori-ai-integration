@@ -1,5 +1,6 @@
 import { test, expect } from '@playwright/test'
 import { readFile } from 'node:fs/promises'
+import { candidateVersion } from './consumer-fixtures'
 
 test('단일 스크립트가 호스트 없이 한 번만 태그를 정의한다', async ({ page }) => {
   const script = await readFile(new URL('../../dist/widget.js', import.meta.url), 'utf8')
@@ -42,7 +43,7 @@ test('단일 스크립트가 호스트 없이 한 번만 태그를 정의한다'
       hostReact: Reflect.has(window, 'React'),
     }
   })
-  expect(state).toEqual({ count: 1, version: '1.0.8-phase4.1', registered: true, shadow: true, hostReact: false })
+  expect(state).toEqual({ count: 1, version: candidateVersion, registered: true, shadow: true, hostReact: false })
   expect(requests.filter(url => url !== 'https://widget.test/')).toEqual([
     'https://widget.test/widget.js', 'https://widget.test/widget.js',
   ])

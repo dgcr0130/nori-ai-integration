@@ -90,6 +90,7 @@ tasks.test {
     dependsOn(tasks.jar)
     systemProperty("ai.integration.jar", tasks.jar.flatMap { it.archiveFile }.get().asFile.absolutePath)
     systemProperty("ai.integration.front", frontDirectory.asFile.absolutePath)
+    systemProperty("ai.integration.candidate.version", integrationVersionValue)
     systemProperty("ai.integration.test.classpath", sourceSets.test.get().runtimeClasspath.asPath)
     systemProperty("nori.broker.test.root", providers.environmentVariable("NORI_PAIRED_BROKER_ROOT")
         .orElse(rootProject.file("../nori-ai-broker").absolutePath).get())

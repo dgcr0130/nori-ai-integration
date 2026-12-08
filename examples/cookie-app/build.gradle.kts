@@ -6,7 +6,7 @@ plugins {
 
 java { toolchain { languageVersion.set(JavaLanguageVersion.of(21)) } }
 dependencies {
-    implementation("com.nori.ai:ai-integration-spring-boot-starter:1.0.8-phase4.1")
+    implementation("com.nori.ai:ai-integration-spring-boot-starter:${project.version}")
     implementation("org.springframework.boot:spring-boot-starter-webmvc")
     implementation("org.springframework.boot:spring-boot-starter-security")
     testImplementation("org.springframework.boot:spring-boot-starter-test")
@@ -32,4 +32,8 @@ val hostBuild by tasks.registering(Exec::class) {
     outputs.dir(layout.buildDirectory.dir("host"))
 }
 tasks.processResources { dependsOn(hostBuild); from(layout.buildDirectory.dir("host")) { into("static") } }
-tasks.test { useJUnitPlatform(); testLogging { events("passed", "skipped", "failed") } }
+tasks.test {
+    useJUnitPlatform()
+    systemProperty("ai.integration.candidate.version", project.version.toString())
+    testLogging { events("passed", "skipped", "failed") }
+}

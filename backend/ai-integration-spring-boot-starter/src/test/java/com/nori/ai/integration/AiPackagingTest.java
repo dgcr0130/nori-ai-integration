@@ -32,7 +32,10 @@ class AiPackagingTest {
             assertThat(registration.strip()).isEqualTo(AiIntegrationAutoConfiguration.class.getName());
             Properties version = new Properties();
             version.load(jar.getInputStream(jar.getJarEntry("META-INF/ai-integration/version.properties")));
-            assertThat(version.getProperty("integrationVersion")).isEqualTo(AiIntegrationAutoConfiguration.INTEGRATION_VERSION);
+            String candidate = System.getProperty("ai.integration.candidate.version");
+            assertThat(candidate).isNotBlank();
+            assertThat(version.getProperty("integrationVersion")).isEqualTo(candidate);
+            assertThat(AiIntegrationAutoConfiguration.INTEGRATION_VERSION).isEqualTo(candidate);
             assertThat(Path.of(jar.getName()).getFileName().toString())
                     .isEqualTo("ai-integration-spring-boot-starter-" + AiIntegrationAutoConfiguration.INTEGRATION_VERSION + ".jar");
         }
