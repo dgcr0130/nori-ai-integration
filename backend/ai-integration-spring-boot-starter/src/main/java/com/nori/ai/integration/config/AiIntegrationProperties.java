@@ -45,7 +45,8 @@ public record AiIntegrationProperties(
         String systemId, String issuer, String gatewayBaseUrl,
         Path serviceTokenFile, Path actorPrivateJwkFile, Path gatewayTokenFile, Path delegationKeyFile,
         List<String> permissionCodes, String reviewPermission, List<Tool> tools,
-        Sse sse, Rpc rpc, ToolBudget tool, Database database, Runtime runtime, Control control) {
+        Sse sse, Rpc rpc, ToolBudget tool, Database database, Runtime runtime, Control control,
+        AdmissionOrigin admissionOrigin) {
     private static final Pattern WHITESPACE = Pattern.compile("\\s");
     private static final JsonMapper JWK_MAPPER = JsonMapper.builder()
             .enable(StreamReadFeature.STRICT_DUPLICATE_DETECTION)
@@ -54,6 +55,7 @@ public record AiIntegrationProperties(
 
     @org.springframework.boot.context.properties.bind.ConstructorBinding
     public AiIntegrationProperties {
+        if (admissionOrigin == null) admissionOrigin = new AdmissionOrigin(false, 0, null);
         permissionCodes = permissionCodes == null ? List.of() : List.copyOf(permissionCodes);
         tools = tools == null ? List.of() : List.copyOf(tools);
         if(sse==null)sse=new Sse(64,65536,java.time.Duration.ofSeconds(180));
@@ -74,6 +76,21 @@ public record AiIntegrationProperties(
         this(enabled,browserCredential,systemId,issuer,gatewayBaseUrl,serviceTokenFile,actorPrivateJwkFile,gatewayTokenFile,delegationKeyFile,permissionCodes,reviewPermission,tools,sse,rpc,tool,database,runtime,
             rpc==null?null:new Control(1,2,1,Math.max(512,Math.min(65536,rpc.bufferBytesPerConnection())),3*Math.max(512,Math.min(65536,rpc.bufferBytesPerConnection()))+16384,4096,(int)Math.max(1,Math.min(2000,tool.queueWaitLimit().toMillis()))));
     }
+    public AiIntegrationProperties(boolean enabled, BrowserCredential browserCredential, String systemId, String issuer,
+            String gatewayBaseUrl, Path serviceTokenFile, Path actorPrivateJwkFile, Path gatewayTokenFile,
+            Path delegationKeyFile, List<String> permissionCodes, String reviewPermission, List<Tool> tools,
+            Sse sse, Rpc rpc, ToolBudget tool, Database database, Runtime runtime, Control control) {
+        this(enabled, browserCredential, systemId, issuer, gatewayBaseUrl, serviceTokenFile, actorPrivateJwkFile,
+                gatewayTokenFile, delegationKeyFile, permissionCodes, reviewPermission, tools, sse, rpc, tool, database,
+                runtime, control, null);
+    }
+
+    public record AdmissionOrigin(boolean enabled, long epoch, String signingKey) {
+        @Override public String toString() {
+            return "AdmissionOrigin[enabled=" + enabled + ", epoch=" + epoch + "]";
+        }
+    }
+
     public record Control(int protocolVersion,int queryProtocolVersion,int maxConnections,int bufferBytesPerConnection,int reservedBytesPerConnection,int metadataBytesPerCall,int requestTimeoutMillis) {}
     public record Sse(int maxConnections, int bufferBytesPerConnection, java.time.Duration lifetime) {}
     public record Rpc(int maxConnections, int bufferBytesPerConnection) {}

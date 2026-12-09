@@ -79,6 +79,11 @@ public final class AiGatewayRelay implements AutoCloseable {
     public boolean drained(){return rpcAdmissions.availablePermits()==properties.rpc().maxConnections() && rpcManager.getTotalStats().getLeased()==0 && rpcManager.getTotalStats().getPending()==0 && sseManager.getTotalStats().getLeased()==0 && sseManager.getTotalStats().getPending()==0;}
 
     public HttpUriRequestBase prepare(HttpServletRequest browser, String path, byte[] body, String assertion) {
+        return prepare(browser, path, body, assertion, null);
+    }
+
+    HttpUriRequestBase prepare(HttpServletRequest browser, String path, byte[] body, String assertion,
+            String verifiedIdempotencyKey) {
         String query = browser.getQueryString();
         final URI target;
         try { target = URI.create(properties.gatewayBaseUrl() + path + (query == null ? "" : "?" + query)); }
@@ -95,6 +100,8 @@ public final class AiGatewayRelay implements AutoCloseable {
             var values = browser.getHeaders(name);
             while (values.hasMoreElements()) request.addHeader(name, values.nextElement());
         }
+        // 증명은 중계 헤더 허용 목록에 포함하지 않는다. 검증한 키는 Connection 헤더의 영향을 받지 않는다.
+        if (verifiedIdempotencyKey != null) request.setHeader("Idempotency-Key", verifiedIdempotencyKey);
         request.setHeader("Authorization", "Bearer " + serviceToken);
         request.setHeader("X-Actor-Assertion", assertion);
         if (body.length > 0) request.setEntity(new ByteArrayEntity(body, (ContentType) null));

@@ -37,14 +37,21 @@ public final class AiBrowserController {
     private final AiActorSigner signer;
     private final AiGatewayRelay gateway;
     private final AiSseRelay sse;
+    private final AiAdmissionOriginController origins;
     private final JsonMapper json = JsonMapper.builder().enable(StreamReadFeature.STRICT_DUPLICATE_DETECTION)
             .enable(DeserializationFeature.FAIL_ON_TRAILING_TOKENS).build();
 
     public AiBrowserController(AiIntegrationProperties properties, AiActorSigner signer, AiGatewayRelay gateway, AiSseRelay sse) {
+        this(properties, signer, gateway, sse, new AiAdmissionOriginController(properties, null));
+    }
+
+    public AiBrowserController(AiIntegrationProperties properties, AiActorSigner signer, AiGatewayRelay gateway,
+            AiSseRelay sse, AiAdmissionOriginController origins) {
         this.properties = properties;
         this.signer = signer;
         this.gateway = gateway;
         this.sse = sse;
+        this.origins = origins;
     }
 
     public static String path(HttpServletRequest request) {
@@ -73,7 +80,8 @@ public final class AiBrowserController {
                 session.put("subject", identity.subject());
                 session.put("canReview", identity.permissionCodes().contains(properties.reviewPermission()));
                 session.put("integrationVersion", AiIntegrationAutoConfiguration.INTEGRATION_VERSION);
-                var csrf = properties.browserCredential() == AiIntegrationProperties.BrowserCredential.COOKIE
+                if (origins.enabled()) session.put("admissionOriginEpoch", origins.epoch());
+                var csrf = properties.browserCredential() == AiIntegrationProperties.BrowserCredential.COOKIE || origins.enabled()
                         ? (CsrfToken) request.getAttribute(CsrfToken.class.getName()) : null;
                 session.put("csrf", csrf == null ? null : Map.of("headerName", csrf.getHeaderName(), "token", csrf.getToken()));
                 response.setContentType("application/json");
@@ -81,17 +89,22 @@ public final class AiBrowserController {
                 log.record("identity", 200, null, null, null);
                 return;
             }
+            if (AiAdmissionOriginController.issuanceRequest(request)) {
+                origins.handle(request, response, identity, log);
+                return;
+            }
             String target = path(request).substring("/api/ai".length());
             if (ROUTES.stream().noneMatch(route -> route.method().equals(request.getMethod()) && route.path().matcher(target).matches())) {
                 throw new Failure(404, "ROUTE_NOT_FOUND", "relay");
             }
+            boolean job = request.getMethod().equals("POST") && AiAdmissionOriginController.questionPath(target);
+            var issued = job && origins.enabled() ? origins.verifyProof(request, identity, target) : null;
             byte[] body = request.getInputStream().readAllBytes();
+            if (issued != null) origins.verifyInput(issued, body);
             guardBody(body);
-            boolean job = request.getMethod().equals("POST") && (target.equals("/v1/query") || target.equals("/v1/analyses")
-                    || target.matches("/v1/conversations/" + ID + "/messages"));
             String assertion = job ? signer.signJob(identity) : signer.sign(identity, null);
             log.record("sign", null, null, null, null);
-            var upstream = gateway.prepare(request, target, body, assertion);
+            var upstream = gateway.prepare(request, target, body, assertion, issued == null ? null : issued.idempotencyKey());
             if (request.getMethod().equals("GET") && target.endsWith("/events")) sse.start(request, response, upstream, identity, log);
             else gateway.ordinary(upstream, response, log);
         } catch (Failure failure) { log.error(response, failure); }
@@ -100,13 +113,15 @@ public final class AiBrowserController {
     private void guardBody(byte[] body) {
         if (body.length == 0) return;
         try {
-            var node = json.readTree(body);
-            if (node != null && node.isObject()) {
-                for (String field : List.of("contextRef", "subject", "permissionCodes", "perm", "pdg", "dlg", "actorAssertion")) {
-                    if (node.has(field)) throw new Failure(400, "INPUT_INVALID", "relay");
-                }
-            }
+            guardIdentity(json.readTree(body));
         } catch (tools.jackson.core.JacksonException failure) { throw new Failure(400, "INPUT_INVALID", "relay"); }
+    }
+
+    static void guardIdentity(tools.jackson.databind.JsonNode node) {
+        if (node == null || !node.isObject()) return;
+        for (String field : List.of("contextRef", "subject", "permissionCodes", "perm", "pdg", "dlg", "actorAssertion")) {
+            if (node.has(field)) throw new Failure(400, "INPUT_INVALID", "relay");
+        }
     }
 
     private static Route route(String method, String path) { return new Route(method, Pattern.compile(path)); }

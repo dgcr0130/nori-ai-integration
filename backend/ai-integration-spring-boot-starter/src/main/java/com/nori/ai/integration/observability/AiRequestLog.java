@@ -16,11 +16,11 @@ public final class AiRequestLog {
     public static final String ATTRIBUTE = AiRequestLog.class.getName();
     private static final Logger LOG = LoggerFactory.getLogger(AiRequestLog.class);
     private static final JsonMapper JSON = JsonMapper.builder().build();
-    private static final Set<String> STAGES = Set.of("identity", "sign", "connect", "relay", "delegate", "handler");
+    private static final Set<String> STAGES = Set.of("identity", "sign", "connect", "relay", "delegate", "handler", "admission-origin");
     private static final Set<String> CODES = Set.of("LOGIN_REQUIRED", "AUTH_UNAVAILABLE", "AUTH_RESULT_INVALID", "SIGNING_FAILED",
             "CSRF_INVALID", "GATEWAY_TIMEOUT", "GATEWAY_UNAVAILABLE", "INPUT_INVALID", "ROUTE_NOT_FOUND",
             "INVALID_INPUT", "NOT_FOUND", "REVIEW_CONFLICT", "REVIEW_FORBIDDEN", "ANSWER_NOT_READY", "KNOWLEDGE_UNAVAILABLE",
-            "REQUEST_FORBIDDEN", "AUTHENTICATION_FAILED", "IDEMPOTENCY_KEY_CONFLICT", "CONVERSATION_ACTIVE",
+            "REQUEST_FORBIDDEN", "AUTHENTICATION_FAILED", "ADMISSION_ORIGIN_REQUIRED", "IDEMPOTENCY_KEY_CONFLICT", "CONVERSATION_ACTIVE",
             "QUEUE_FULL", "MODEL_LOADING", "MODEL_CONTEXT_MISMATCH", "MODEL_DIGEST_MISMATCH", "INFERENCE_UNAVAILABLE",
             "INPUT_BUDGET_EXCEEDED", "PLAN_INVALID", "LLM_UNAVAILABLE", "RESOURCE_NOT_FOUND", "TIME_WINDOW_REQUIRED",
             "QUEUE_TIMEOUT", "WORKER_INTERRUPTED", "CONTRACT_INVALID", "SYSTEM_SCOPE_MISMATCH",
@@ -58,6 +58,10 @@ public final class AiRequestLog {
         response.setHeader("Cache-Control", "no-store");
         response.setContentType("application/json");
         response.setCharacterEncoding("UTF-8");
+        if ("admission-origin".equals(failure.stage())) {
+            response.getOutputStream().write(JSON.writeValueAsBytes(Map.of("error", failure.code(), "message", errorMessage)));
+            return;
+        }
         response.getOutputStream().write(JSON.writeValueAsBytes(Map.of("code", failure.code(),
                 "message", errorMessage, "requestId", requestId())));
     }
@@ -72,6 +76,8 @@ public final class AiRequestLog {
             case "GATEWAY_TIMEOUT" -> "AI 응답 대기 시간이 초과되었습니다.";
             case "GATEWAY_UNAVAILABLE" -> "AI 서비스에 연결할 수 없습니다. 잠시 후 다시 시도해 주세요.";
             case "INPUT_INVALID" -> "요청 입력을 확인해 주세요.";
+            case "ADMISSION_ORIGIN_REQUIRED" -> "화면을 새로고침해 주세요. 접수 여부를 확인하지 못한 이전 질문은 다시 보내지 않습니다.";
+            case "IDEMPOTENCY_KEY_CONFLICT" -> "기존 접수 정보와 요청이 일치하지 않습니다.";
             case "ROUTE_NOT_FOUND" -> "요청한 AI 경로를 찾을 수 없습니다.";
             default -> throw new IllegalArgumentException("AI 오류 메시지가 정의되지 않았습니다.");
         };

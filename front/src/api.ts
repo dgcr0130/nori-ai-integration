@@ -8,12 +8,14 @@ export interface Session {
   subject: string
   canReview: boolean
   integrationVersion: string
+  admissionOriginEpoch?: string
   csrf: { headerName: string; token: string } | null
 }
 
 const forbiddenHeaders = new Set([
   'accept', 'content-type', 'cookie', 'host', 'idempotency-key', 'last-event-id',
   'x-nori-ai-csrf', 'x-actor-assertion', 'x-request-id',
+  'x-nori-ai-admission-origin', 'x-nori-ai-admission-epoch',
 ])
 
 export function object(value: unknown): Record<string, unknown> {
@@ -32,6 +34,10 @@ export class LoginRequired extends Error {
 
 export class TransportFailure extends Error {
   constructor() { super('응답을 확인할 수 없습니다.') }
+}
+
+export class InvalidResponse extends Error {
+  constructor() { super('응답 형식을 확인할 수 없습니다.') }
 }
 
 export class ApiFailure extends Error {
@@ -73,6 +79,8 @@ interface Options {
   method?: 'GET' | 'POST' | 'PUT' | 'DELETE'
   body?: string
   key?: string
+  originProof?: string
+  originEpoch?: string
   lastId?: string
   signal?: AbortSignal
   accept?: string
@@ -111,6 +119,8 @@ export class AiApi {
     headers.set('Accept', options.accept ?? 'application/json')
     if (options.body !== undefined) headers.set('Content-Type', 'application/json')
     if (options.key !== undefined) headers.set('Idempotency-Key', options.key)
+    if (options.originProof !== undefined) headers.set('X-Nori-AI-Admission-Origin', options.originProof)
+    if (options.originEpoch !== undefined) headers.set('X-Nori-AI-Admission-Epoch', options.originEpoch)
     if (options.lastId) headers.set('Last-Event-ID', options.lastId)
     if (options.method && options.method !== 'GET' && this.csrf) headers.set(this.csrf.headerName, this.csrf.token)
     return headers
@@ -135,7 +145,11 @@ export class AiApi {
         if (controller.signal.aborted) throw error
         throw new TransportFailure()
       }
-      if (!response.ok) throw new ApiFailure(response.status, await readBody(response), response.headers)
+      if (!response.ok) {
+        // 오류 본문이 유실돼도 확정 HTTP 상태를 접수 결과가 불확실한 전송 오류로 바꾸지 않는다.
+        const body = await readBody(response).catch(() => null)
+        throw new ApiFailure(response.status, body, response.headers)
+      }
       const value = await consume(response)
       controller.signal.throwIfAborted()
       return value
@@ -157,7 +171,10 @@ export class AiApi {
     const value = object(await this.request('/session', { signal }))
     const csrf = value.csrf === null ? null : object(value.csrf)
     if (typeof value.canReview !== 'boolean') throw new Error('응답 형식을 확인할 수 없습니다.')
+    const epoch = value.admissionOriginEpoch
+    if (epoch !== undefined && (typeof epoch !== 'string' || !/^-?\d+$/.test(epoch))) throw new InvalidResponse()
     const session = {
+      admissionOriginEpoch: epoch,
       subject: text(value.subject), canReview: value.canReview, integrationVersion: text(value.integrationVersion),
       csrf: csrf === null ? null : { headerName: text(csrf.headerName), token: text(csrf.token) },
     }
@@ -176,7 +193,7 @@ async function readBody(response: Response): Promise<unknown> {
   try { body = await response.text() } catch { throw new TransportFailure() }
   if (!body) return null
   if (!(response.headers.get('Content-Type') ?? '').includes('json')) return body
-  try { return JSON.parse(body) as unknown } catch { throw new Error('응답 형식을 확인할 수 없습니다.') }
+  try { return JSON.parse(body) as unknown } catch { throw new InvalidResponse() }
 }
 
 export function questionContext(now = new Date()): { timezone: string; referenceTime: string } {

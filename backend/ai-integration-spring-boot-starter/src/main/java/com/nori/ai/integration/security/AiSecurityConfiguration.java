@@ -1,6 +1,8 @@
 package com.nori.ai.integration.security;
 
+import com.nori.ai.integration.admission.AiAdmissionOriginStore;
 import com.nori.ai.integration.api.AiRequestIdentityResolver;
+import com.nori.ai.integration.web.AiAdmissionOriginController;
 import com.nori.ai.integration.api.AiAccessDecisionProvider;
 import com.nori.ai.integration.web.AiAccessDecisionController;
 import org.springframework.beans.factory.ObjectProvider;
@@ -118,8 +120,14 @@ public class AiSecurityConfiguration {
     }
     @Bean AiGatewayRelay aiGatewayRelay(AiIntegrationProperties properties, AiRuntimeResources resources) { return new AiGatewayRelay(properties, resources); }
     @Bean AiSseRelay aiSseRelay(AiGatewayRelay gateway, AiIdentityService identities) { return new AiSseRelay(gateway, identities); }
+    @Bean AiAdmissionOriginController aiAdmissionOriginController(AiIntegrationProperties properties,
+            ObjectProvider<AiAdmissionOriginStore> store) {
+        return new AiAdmissionOriginController(properties, properties.admissionOrigin().enabled() ? store.getIfAvailable() : null);
+    }
     @Bean AiBrowserController aiBrowserController(AiIntegrationProperties properties, AiActorSigner signer,
-            AiGatewayRelay gateway, AiSseRelay sse) { return new AiBrowserController(properties, signer, gateway, sse); }
+            AiGatewayRelay gateway, AiSseRelay sse, AiAdmissionOriginController origins) {
+        return new AiBrowserController(properties, signer, gateway, sse, origins);
+    }
 
     @Bean
     @Order(BROWSER_ORDER)
@@ -132,15 +140,22 @@ public class AiSecurityConfiguration {
                 .securityContext(context -> context.disable())
                 .headers(headers -> headers.cacheControl(cache -> cache.disable()))
                 .authorizeHttpRequests(authorize -> authorize.anyRequest().permitAll());
-        if (properties.browserCredential() == AiIntegrationProperties.BrowserCredential.HEADER) http.csrf(csrf -> csrf.disable());
+        boolean headerCredential = properties.browserCredential() == AiIntegrationProperties.BrowserCredential.HEADER;
+        if (headerCredential && !properties.admissionOrigin().enabled()) http.csrf(csrf -> csrf.disable());
         else {
             var repository = new CookieCsrfTokenRepository();
             repository.setCookieName("NORI_AI_XSRF");
             repository.setHeaderName("X-Nori-AI-CSRF");
             repository.setCookiePath("/");
             repository.setCookieCustomizer(cookie -> cookie.sameSite("Strict"));
-            http.csrf(csrf -> csrf.csrfTokenRepository(repository)
-                    .csrfTokenRequestHandler(new CsrfTokenRequestAttributeHandler()));
+            http.csrf(csrf -> {
+                csrf.csrfTokenRepository(repository).csrfTokenRequestHandler(new CsrfTokenRequestAttributeHandler());
+                if (headerCredential) {
+                    csrf.requireCsrfProtectionMatcher(request -> AiAdmissionOriginController.issuanceRequest(request)
+                            || ("POST".equals(request.getMethod()) && AiAdmissionOriginController.questionPath(
+                                    AiBrowserController.path(request).substring("/api/ai".length()))));
+                }
+            });
         }
         http.exceptionHandling(exceptions -> exceptions.accessDeniedHandler((request, response, failure) ->
                 ((AiRequestLog) request.getAttribute(AiRequestLog.ATTRIBUTE)).error(response,

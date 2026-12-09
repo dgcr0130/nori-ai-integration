@@ -1,5 +1,5 @@
 import { useEffect, useRef, useSyncExternalStore, useState } from 'react'
-import { AiApi, ApiFailure, LoginRequired, TransportFailure, object, questionContext, text, type Session } from './api'
+import { AiApi, ApiFailure, InvalidResponse, LoginRequired, TransportFailure, object, questionContext, text, type Session } from './api'
 import { readEvents, terminalEvents } from './stream'
 import { Feedback, emptyFeedback, characterCount, feedbackReceipt, feedbackError, type FeedbackDraft } from './feedback'
 import { Review, ReviewList, emptyReview, emptyReviewDraft, reviewList, reviewDetail, reviewAction, type ReviewState, type ReviewStatus, type ReviewDraft } from './review'
@@ -7,7 +7,23 @@ import { Icon } from './icons'
 import { statusLabel } from './readable'
 
 interface Accepted { jobId: string; conversationId: string; messageId: string; queuePosition: number }
-interface LogicalQuestion { path: string; body: string; key: string; query: string }
+interface AdmissionOrigin { idempotencyKey: string; originProof: string }
+interface LogicalQuestion {
+  path: string; body: string; nonce: string; query: string; epoch: string | undefined; origin: AdmissionOrigin | null
+}
+
+const refreshAdmissionNotice = '화면을 새로고침해 주세요. 접수 여부를 확인하지 못한 이전 질문은 다시 보내지 않습니다.'
+
+function originView(value: unknown): AdmissionOrigin {
+  try {
+    const fields = object(value)
+    const idempotencyKey = text(fields.idempotencyKey), originProof = text(fields.originProof)
+    const headers = new Headers({ 'Idempotency-Key': idempotencyKey, 'X-Nori-AI-Admission-Origin': originProof })
+    if (!idempotencyKey || !originProof || headers.get('Idempotency-Key') !== idempotencyKey
+      || headers.get('X-Nori-AI-Admission-Origin') !== originProof) throw new InvalidResponse()
+    return { idempotencyKey, originProof }
+  } catch { throw new InvalidResponse() }
+}
 interface ConversationEntry { id: string; title: string | null }
 interface Citation { number: number; evidenceId: string; sourceType: string; title: string | null }
 interface Answer { kind: string; text: string; citations: Citation[] }
@@ -604,7 +620,8 @@ export class ConversationModel {
     const query = this.state.query, target = this.state.conversationId
     const question = {
       path: target ? `/v1/conversations/${encodeURIComponent(target)}/messages` : '/v1/query',
-      body: JSON.stringify({ query, context: questionContext() }), key: crypto.randomUUID(), query,
+      body: JSON.stringify({ query, context: questionContext() }), nonce: crypto.randomUUID(), query,
+      epoch: this.sessionValue?.admissionOriginEpoch, origin: null,
     }
     this.invalidateConversationReads()
     if (!await this.refreshSession()) return
@@ -619,12 +636,30 @@ export class ConversationModel {
     this.invalidateConversationReads()
     this.admission = question
     try {
-      accepted = acceptedView(await this.request(question.path, { method: 'POST', body: question.body, key: question.key }))
+      if (question.epoch !== this.sessionValue?.admissionOriginEpoch) {
+        this.update({ retry: null, query: '', notice: refreshAdmissionNotice })
+        return
+      }
+      if (question.epoch !== undefined && !question.origin) {
+        const issued = await this.request('/admission-origin', {
+          method: 'POST', originEpoch: question.epoch,
+          body: JSON.stringify({ nonce: question.nonce, path: question.path, body: JSON.parse(question.body) }),
+        })
+        question.origin = originView(issued)
+      }
+      const response = await this.request(question.path, {
+        method: 'POST', body: question.body,
+        key: question.origin?.idempotencyKey ?? question.nonce, originProof: question.origin?.originProof,
+      })
+      try { accepted = acceptedView(response) } catch { throw new InvalidResponse() }
     } catch (error) {
-      if (error instanceof TransportFailure || (error instanceof ApiFailure && error.uncertain)) {
+      if (error instanceof InvalidResponse || error instanceof TransportFailure || (error instanceof ApiFailure && error.uncertain)) {
         this.update({ retry: question, notice: '응답을 확인할 수 없습니다. 다시 보내기를 눌러 주세요.' })
         return
       }
+      const originRejected = error instanceof ApiFailure && error.status === 409
+        && (question.epoch !== undefined || error.code === 'ADMISSION_ORIGIN_REQUIRED' || error.code === 'IDEMPOTENCY_KEY_CONFLICT')
+      this.update({ retry: null, ...(originRejected ? { query: '' } : {}) })
       throw error
     } finally { if (this.admission === question) this.admission = null }
     this.clearSources()

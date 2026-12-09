@@ -1,5 +1,6 @@
 package com.nori.ai.integration;
 
+import com.nori.ai.integration.admission.AiAdmissionOriginStore;
 import com.nori.ai.integration.api.AiRequestIdentity;
 import com.nori.ai.integration.api.AiRequestIdentityResolver;
 import com.nori.ai.integration.config.AiIntegrationProperties;
@@ -251,6 +252,9 @@ final class PhaseTwoFixtures {
         final String base;
         final HttpClient client = HttpClient.newBuilder().followRedirects(HttpClient.Redirect.NEVER).build();
         App(AiIntegrationProperties properties) {
+            this(properties, Map.of(), null);
+        }
+        App(AiIntegrationProperties properties, Map<String, Object> overrides, AiAdmissionOriginStore originStore) {
             String prefix = "nori.ai.integration.";
             var inputs = new java.util.LinkedHashMap<String, Object>();
             inputs.put("server.address", "127.0.0.1"); inputs.put("server.port", "0");
@@ -266,7 +270,13 @@ final class PhaseTwoFixtures {
             for (int index = 0; index < properties.permissionCodes().size(); index++) inputs.put(prefix + "permission-codes[" + index + "]", properties.permissionCodes().get(index));
             inputs.put(prefix + "review-permission", "AI_REVIEW");
             inputs.putAll(AiResourceBudgetTest.settings(properties));
-            context = new SpringApplicationBuilder(Host.class).web(WebApplicationType.SERVLET).properties(inputs).run();
+            inputs.putAll(overrides);
+            var application = new SpringApplicationBuilder(Host.class).web(WebApplicationType.SERVLET).properties(inputs);
+            if (originStore != null) {
+                application.initializers(context -> ((org.springframework.context.support.GenericApplicationContext) context)
+                        .registerBean(AiAdmissionOriginStore.class, () -> originStore));
+            }
+            context = application.run();
             base = "http://127.0.0.1:" + ((WebServerApplicationContext) context).getWebServer().getPort();
         }
         HttpResponse<byte[]> send(String method, String path, byte[] body, String... headers) throws IOException, InterruptedException {
