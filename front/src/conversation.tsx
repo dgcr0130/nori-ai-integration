@@ -658,8 +658,9 @@ export class ConversationModel {
         return
       }
       const originRejected = error instanceof ApiFailure && error.status === 409
-        && (question.epoch !== undefined || error.code === 'ADMISSION_ORIGIN_REQUIRED' || error.code === 'IDEMPOTENCY_KEY_CONFLICT')
-      this.update({ retry: null, ...(originRejected ? { query: '' } : {}) })
+        && (question.epoch !== undefined || error.code === 'ADMISSION_ORIGIN_REQUIRED')
+      if (originRejected) this.update({ retry: null, query: '' })
+      else if (question.epoch !== undefined) this.update({ retry: null })
       throw error
     } finally { if (this.admission === question) this.admission = null }
     this.clearSources()
