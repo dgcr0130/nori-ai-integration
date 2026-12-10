@@ -48,7 +48,7 @@ class AiSseRelayTest {
     @BeforeAll void start() throws Exception {
         gateway = new PhaseTwoFixtures.Gateway();
         app = new PhaseTwoFixtures.App(PhaseTwoFixtures.keys(directory, gateway.base(), BrowserCredential.HEADER,
-                List.of("AI_READ", "AI_REVIEW")).properties());
+                List.of("AI_READ", "AI_REVIEW")));
         relay = app.context.getBean("controlledSse", AiSseRelay.class);
         timers = app.context.getBean(PhaseTwoFixtures.ManualTimers.class);
     }
@@ -182,7 +182,7 @@ class AiSseRelayTest {
                 List.of("AI_READ", "AI_REVIEW")).properties();
         try (var source = new Source(); var ownGateway = new com.nori.ai.integration.web.AiGatewayRelay(properties)) {
             gateway.streaming = source;
-            var identities = new com.nori.ai.integration.security.AiIdentityService(request -> PhaseTwoFixtures.LOGGED_IN, properties);
+            var identities = new com.nori.ai.integration.security.AiIdentityService(request -> PhaseTwoFixtures.LOGGED_IN,PhaseTwoFixtures.catalog("Example_1",List.of("AI_READ","AI_REVIEW")));
             try (var own = new AiSseRelay(ownGateway, identities, new PhaseTwoFixtures.ManualTimers())) {
                 var request = new MockHttpServletRequest("GET", "/api/ai/v1/analyses/job/events"); request.setAsyncSupported(true);
                 var writes = new AtomicReference<jakarta.servlet.WriteListener>();
@@ -220,7 +220,7 @@ class AiSseRelayTest {
                 List.of("AI_READ", "AI_REVIEW")).properties();
         try (var source = new Source(); var ownGateway = new com.nori.ai.integration.web.AiGatewayRelay(properties)) {
             gateway.streaming = source;
-            var identities = new com.nori.ai.integration.security.AiIdentityService(request -> PhaseTwoFixtures.LOGGED_IN, properties);
+            var identities = new com.nori.ai.integration.security.AiIdentityService(request -> PhaseTwoFixtures.LOGGED_IN,PhaseTwoFixtures.catalog("Example_1",List.of("AI_READ","AI_REVIEW")));
             var timers = new PhaseTwoFixtures.ManualTimers();
             try (var own = new AiSseRelay(ownGateway, identities, timers)) {
                 var request = new MockHttpServletRequest("GET", "/api/ai/v1/analyses/job/events"); request.setAsyncSupported(true);
@@ -248,7 +248,7 @@ class AiSseRelayTest {
         var properties=PhaseTwoFixtures.keys(directory.resolve("bounded"),upstream.base(),BrowserCredential.HEADER,List.of("AI_READ","AI_REVIEW")).properties();
         var release=new CountDownLatch(1);upstream.streaming=exchange->{try(exchange){release.await();}catch(InterruptedException interrupted){Thread.currentThread().interrupt();}};
         try(var ownGateway=new com.nori.ai.integration.web.AiGatewayRelay(properties)){
-            var identities=new com.nori.ai.integration.security.AiIdentityService(request->PhaseTwoFixtures.LOGGED_IN,properties);
+            var identities=new com.nori.ai.integration.security.AiIdentityService(request->PhaseTwoFixtures.LOGGED_IN,PhaseTwoFixtures.catalog("Example_1",List.of("AI_READ","AI_REVIEW")));
             try(var own=new AiSseRelay(ownGateway,identities,new PhaseTwoFixtures.ManualTimers())){
                 int maximum=properties.sse().maxConnections();
                 for(int index=0;index<maximum+2;index++){
@@ -267,7 +267,7 @@ class AiSseRelayTest {
     @Test void heartbeatWaitsForCompleteFrameAndPreservesSplitPayloadBytes() throws Exception {
         var properties=PhaseTwoFixtures.keys(directory.resolve("split-frame"),gateway.base(),BrowserCredential.HEADER,List.of("AI_READ","AI_REVIEW")).properties();
         try(var source=new Source();var ownGateway=new com.nori.ai.integration.web.AiGatewayRelay(properties)){
-            gateway.streaming=source;var identities=new com.nori.ai.integration.security.AiIdentityService(request->PhaseTwoFixtures.LOGGED_IN,properties);var ownTimers=new PhaseTwoFixtures.ManualTimers();
+            gateway.streaming=source;var identities=new com.nori.ai.integration.security.AiIdentityService(request->PhaseTwoFixtures.LOGGED_IN,PhaseTwoFixtures.catalog("Example_1",List.of("AI_READ","AI_REVIEW")));var ownTimers=new PhaseTwoFixtures.ManualTimers();
             try(var own=new AiSseRelay(ownGateway,identities,ownTimers)){
                 var bytes=new java.io.ByteArrayOutputStream();var request=new MockHttpServletRequest("GET","/events");request.setAsyncSupported(true);
                 var response=new MockHttpServletResponse(){@Override public jakarta.servlet.ServletOutputStream getOutputStream(){return new jakarta.servlet.ServletOutputStream(){public boolean isReady(){return true;}public void setWriteListener(jakarta.servlet.WriteListener listener){}public void write(int value){bytes.write(value);}};}};
@@ -287,11 +287,11 @@ class AiSseRelayTest {
     void smallValidBufferDeliversNormalFramesHeartbeatAndTerminal(int budget) throws Exception {
         var p=PhaseTwoFixtures.keys(directory.resolve("small-"+budget),gateway.base(),BrowserCredential.HEADER,List.of("AI_READ","AI_REVIEW")).properties();
         var sse=new com.nori.ai.integration.config.AiIntegrationProperties.Sse(p.sse().maxConnections(),budget,p.sse().lifetime());
-        var draft=new com.nori.ai.integration.config.AiIntegrationProperties(p.enabled(),p.browserCredential(),p.systemId(),p.issuer(),p.gatewayBaseUrl(),p.serviceTokenFile(),p.actorPrivateJwkFile(),p.gatewayTokenFile(),p.delegationKeyFile(),p.permissionCodes(),p.reviewPermission(),p.tools(),sse,p.rpc(),p.tool(),p.database(),p.runtime());
+        var draft=new com.nori.ai.integration.config.AiIntegrationProperties(p.enabled(),p.browserCredential(),p.systemId(),p.issuer(),p.gatewayBaseUrl(),p.serviceTokenFile(),p.actorPrivateJwkFile(),p.gatewayTokenFile(),p.delegationKeyFile(),p.reviewPermission(),sse,p.rpc(),p.tool(),p.database(),p.runtime());
         var m=new com.nori.ai.integration.config.AiIntegrationProperties.Runtime(p.runtime().configRevision(),p.runtime().normalizedSha256(),com.nori.ai.integration.config.AiRuntimeResources.payloadHash(draft),p.runtime().peakEvidenceSha256(),true);
-        var properties=new com.nori.ai.integration.config.AiIntegrationProperties(p.enabled(),p.browserCredential(),p.systemId(),p.issuer(),p.gatewayBaseUrl(),p.serviceTokenFile(),p.actorPrivateJwkFile(),p.gatewayTokenFile(),p.delegationKeyFile(),p.permissionCodes(),p.reviewPermission(),p.tools(),sse,p.rpc(),p.tool(),p.database(),m);
+        var properties=new com.nori.ai.integration.config.AiIntegrationProperties(p.enabled(),p.browserCredential(),p.systemId(),p.issuer(),p.gatewayBaseUrl(),p.serviceTokenFile(),p.actorPrivateJwkFile(),p.gatewayTokenFile(),p.delegationKeyFile(),p.reviewPermission(),sse,p.rpc(),p.tool(),p.database(),m);
         try(var source=new Source();var ownGateway=new com.nori.ai.integration.web.AiGatewayRelay(properties)){
-            gateway.streaming=source;var identities=new com.nori.ai.integration.security.AiIdentityService(request->PhaseTwoFixtures.LOGGED_IN,properties);var ownTimers=new PhaseTwoFixtures.ManualTimers();
+            gateway.streaming=source;var identities=new com.nori.ai.integration.security.AiIdentityService(request->PhaseTwoFixtures.LOGGED_IN,PhaseTwoFixtures.catalog("Example_1",List.of("AI_READ","AI_REVIEW")));var ownTimers=new PhaseTwoFixtures.ManualTimers();
             try(var own=new AiSseRelay(ownGateway,identities,ownTimers)){
                 var bytes=new java.io.ByteArrayOutputStream();var request=new MockHttpServletRequest("GET","/events");request.setAsyncSupported(true);
                 var response=new MockHttpServletResponse(){@Override public jakarta.servlet.ServletOutputStream getOutputStream(){return new jakarta.servlet.ServletOutputStream(){public boolean isReady(){return true;}public void setWriteListener(jakarta.servlet.WriteListener listener){}public void write(int value){bytes.write(value);}};}};
@@ -306,7 +306,7 @@ class AiSseRelayTest {
     @Test void initializationFailureBeforeFirstWriteReleasesActualReaderAndTimers() throws Exception {
         var properties=PhaseTwoFixtures.keys(directory.resolve("initial-failure"),gateway.base(),BrowserCredential.HEADER,List.of("AI_READ","AI_REVIEW")).properties();
         try(var source=new Source();var ownGateway=new com.nori.ai.integration.web.AiGatewayRelay(properties)){
-            gateway.streaming=source;var identities=new com.nori.ai.integration.security.AiIdentityService(request->PhaseTwoFixtures.LOGGED_IN,properties);
+            gateway.streaming=source;var identities=new com.nori.ai.integration.security.AiIdentityService(request->PhaseTwoFixtures.LOGGED_IN,PhaseTwoFixtures.catalog("Example_1",List.of("AI_READ","AI_REVIEW")));
             try(var own=new AiSseRelay(ownGateway,identities,new PhaseTwoFixtures.ManualTimers())){
                 var request=new MockHttpServletRequest("GET","/events");request.setAsyncSupported(true);
                 var response=new MockHttpServletResponse(){@Override public jakarta.servlet.ServletOutputStream getOutputStream(){return new jakarta.servlet.ServletOutputStream(){public boolean isReady(){return false;}public void setWriteListener(jakarta.servlet.WriteListener listener){throw new UnsupportedOperationException("fixture initialization");}public void write(int value){}};}};
@@ -321,7 +321,7 @@ class AiSseRelayTest {
         var sent=new CountDownLatch(1);var finished=new CountDownLatch(1);var writes=new java.util.concurrent.atomic.AtomicInteger();
         gateway.streaming=exchange->{try(exchange){exchange.getResponseHeaders().add("Content-Type","application/json");exchange.sendResponseHeaders(503,0);sent.countDown();byte[] chunk="x".repeat(4096).getBytes(StandardCharsets.US_ASCII);for(int i=0;i<512;i++){exchange.getResponseBody().write(chunk);exchange.getResponseBody().flush();}}catch(IOException expectedDisconnect){/* 이 연결의 bounded 출력이 종료되면 원천 쓰기도 종료됩니다. */}finally{finished.countDown();}};
         try(var ownGateway=new com.nori.ai.integration.web.AiGatewayRelay(properties)){
-            var identities=new com.nori.ai.integration.security.AiIdentityService(request->PhaseTwoFixtures.LOGGED_IN,properties);
+            var identities=new com.nori.ai.integration.security.AiIdentityService(request->PhaseTwoFixtures.LOGGED_IN,PhaseTwoFixtures.catalog("Example_1",List.of("AI_READ","AI_REVIEW")));
             try(var own=new AiSseRelay(ownGateway,identities,new PhaseTwoFixtures.ManualTimers())){
                 var request=new MockHttpServletRequest("GET","/events");request.setAsyncSupported(true);
                 var response=new MockHttpServletResponse(){@Override public jakarta.servlet.ServletOutputStream getOutputStream(){return new jakarta.servlet.ServletOutputStream(){public boolean isReady(){return false;}public void setWriteListener(jakarta.servlet.WriteListener listener){}public void write(int value){writes.incrementAndGet();}};}};
@@ -337,7 +337,7 @@ class AiSseRelayTest {
         var entered=new CountDownLatch(1);var release=new CountDownLatch(1);var observed=new AtomicReference<String>();var writes=new java.util.concurrent.atomic.AtomicInteger();var roles=new java.util.concurrent.atomic.AtomicInteger();
         try(var source=new Source();var otherSource=new Source();var ownGateway=new com.nori.ai.integration.web.AiGatewayRelay(properties)){
             gateway.streaming=exchange->{if(exchange.getRequestURI().getPath().contains("other"))otherSource.accept(exchange);else source.accept(exchange);};
-            var identities=new com.nori.ai.integration.security.AiIdentityService(request->{if("other".equals(request.getHeader("X-Fixture")))return PhaseTwoFixtures.LOGGED_IN;assertThat(request.isUserInRole("UNREGISTERED_ROLE")).isTrue();entered.countDown();for(;;){try{release.await();break;}catch(InterruptedException ignored){/* DB 종료가 아직 확인되지 않은 대조군입니다. */}}observed.set(request.getHeader("X-Fixture"));request.isUserInRole("UNREGISTERED_ROLE");return PhaseTwoFixtures.LOGGED_IN;},properties);
+            var identities=new com.nori.ai.integration.security.AiIdentityService(request->{if("other".equals(request.getHeader("X-Fixture")))return PhaseTwoFixtures.LOGGED_IN;assertThat(request.isUserInRole("UNREGISTERED_ROLE")).isTrue();entered.countDown();for(;;){try{release.await();break;}catch(InterruptedException ignored){/* DB 종료가 아직 확인되지 않은 대조군입니다. */}}observed.set(request.getHeader("X-Fixture"));request.isUserInRole("UNREGISTERED_ROLE");return PhaseTwoFixtures.LOGGED_IN;},PhaseTwoFixtures.catalog("Example_1",List.of("AI_READ","AI_REVIEW")));
             var ownTimers=new PhaseTwoFixtures.ManualTimers();
             try(var own=new AiSseRelay(ownGateway,identities,ownTimers)){
                 var request=new MockHttpServletRequest("GET","/events"){@Override public boolean isUserInRole(String role){roles.incrementAndGet();return role.equals("UNREGISTERED_ROLE");}};request.setAsyncSupported(true);request.addHeader("X-Fixture","original");

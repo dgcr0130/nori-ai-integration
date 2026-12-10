@@ -2,6 +2,7 @@ package example;
 
 import com.nori.ai.integration.api.AiRequestIdentity;
 import com.nori.ai.integration.api.AiRequestIdentityResolver;
+import com.nori.ai.integration.api.AiToolContract;
 import com.nori.ai.integration.api.AiToolItem;
 import com.nori.ai.integration.api.AiToolRegistration;
 import com.nori.ai.integration.api.AiToolResult;
@@ -56,7 +57,7 @@ public class HeaderExampleApplication {
     }
 
     @Bean AiToolRegistration exampleRead() {
-        return AiToolRegistration.of("demo.record.read", call -> new AiToolResult(AiToolResult.Status.SUCCESS,
+        return AiToolRegistration.of("demo.record.read", new AiToolContract("resource:string", "recordId:string", Set.of("DEMO_READ")), call -> new AiToolResult(AiToolResult.Status.SUCCESS,
                 List.of(new AiToolItem("demo:record:1", "중립 업무 자료", Map.of("recordId", "1"), null)),
                 List.of(), List.of(), new AiToolResult.RetentionMeta(List.of(), List.of())));
     }

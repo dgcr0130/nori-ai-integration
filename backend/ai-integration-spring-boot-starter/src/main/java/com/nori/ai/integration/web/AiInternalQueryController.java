@@ -96,7 +96,7 @@ public final class AiInternalQueryController {
         // 인증을 먼저 확정하며 본문은 식별값 복원에도 같은 상한으로만 읽는다.
         boolean authenticated = authenticated(request);
         byte[] bytes = request.getInputStream().readNBytes(MAX_REQUEST_BYTES + 1);
-        JsonNode body = parse(bytes);
+        JsonNode body = parse(bytes, MAX_REQUEST_BYTES);
         Identity id = identity(body);
         AiToolEnvelopeAssembler.Response result;
         try {
@@ -113,9 +113,8 @@ public final class AiInternalQueryController {
             var delegation = verify(body, pdg);
             String toolId = body.get("toolId").asString();
             var handler = handlers.get(toolId);
-            var tool = properties.tools().stream().filter(value -> value.id().equals(toolId)).findFirst().orElse(null);
-            if (handler == null || tool == null) throw new Failure(404, "TOOL_NOT_FOUND", "delegate");
-            if (!delegation.permissions().containsAll(tool.requiredPermissions())) throw denied();
+            if (handler == null) throw new Failure(404, "TOOL_NOT_FOUND", "delegate");
+            if (!delegation.permissions().containsAll(handler.contract().requiredPermissions())) throw denied();
             if (!body.get("arguments").isObject()) throw input();
             var targets = targets(body.get("targets"));
             Instant deadline = deadline(body.get("deadline").asString());
@@ -187,8 +186,8 @@ public final class AiInternalQueryController {
         try { return MessageDigest.getInstance("SHA-256").digest(value); }
         catch (NoSuchAlgorithmException failure) { throw new IllegalStateException("SHA-256을 사용할 수 없습니다."); }
     }
-    static JsonNode parse(byte[] bytes) {
-        if (bytes.length > MAX_REQUEST_BYTES) return null;
+    static JsonNode parse(byte[] bytes, int limit) {
+        if (bytes.length > limit) return null;
         try {
             String text = StandardCharsets.UTF_8.newDecoder().onMalformedInput(CodingErrorAction.REPORT)
                     .onUnmappableCharacter(CodingErrorAction.REPORT).decode(ByteBuffer.wrap(bytes)).toString();

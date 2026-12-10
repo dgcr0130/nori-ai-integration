@@ -2,7 +2,7 @@ package com.nori.ai.integration.security;
 
 import com.nori.ai.integration.api.AiRequestIdentity;
 import com.nori.ai.integration.api.AiRequestIdentityResolver;
-import com.nori.ai.integration.config.AiIntegrationProperties;
+import com.nori.ai.integration.config.AiContractCatalog;
 import jakarta.servlet.http.HttpServletRequest;
 import java.util.Set;
 import java.util.TreeSet;
@@ -11,9 +11,9 @@ public final class AiIdentityService {
     private final AiRequestIdentityResolver resolver;
     private final Set<String> table;
 
-    public AiIdentityService(AiRequestIdentityResolver resolver, AiIntegrationProperties properties) {
+    public AiIdentityService(AiRequestIdentityResolver resolver, AiContractCatalog catalog) {
         this.resolver = resolver;
-        table = Set.copyOf(properties.permissionCodes());
+        table = Set.copyOf(catalog.permissionCodes());
     }
 
     public AiRequestIdentity current(HttpServletRequest request) {

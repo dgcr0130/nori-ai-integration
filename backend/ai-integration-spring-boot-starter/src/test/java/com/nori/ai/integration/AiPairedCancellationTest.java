@@ -4,6 +4,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import com.nori.ai.integration.api.AiAccessDecisionProvider;
 import com.nori.ai.integration.api.AiRequestIdentity;
 import com.nori.ai.integration.api.AiRequestIdentityResolver;
+import com.nori.ai.integration.api.AiToolContract;
 import com.nori.ai.integration.api.AiToolItem;
 import com.nori.ai.integration.api.AiToolRegistration;
 import com.nori.ai.integration.api.AiToolResult;
@@ -46,7 +47,7 @@ class AiPairedCancellationTest {
         @Bean AiRequestIdentityResolver resolver() { return request -> new AiRequestIdentity(false, null, Set.of()); }
         @Bean AiAccessDecisionProvider access() { return new Policy(); }
         @Bean AiToolRegistration registration(Calls calls) {
-            return AiToolRegistration.of("example.read", call -> {
+            return AiToolRegistration.of("example.read", new AiToolContract("resource:string", "value:string", PERMISSIONS), call -> {
                 calls.subjects.add(call.subject());
                 if (call.subject().equals("after")) calls.waitForRelease();
                 return new AiToolResult(AiToolResult.Status.SUCCESS,
@@ -75,13 +76,10 @@ class AiPairedCancellationTest {
 
     static final class Policy implements AiAccessDecisionProvider {
         final Map<UUID, Request> grants = new ConcurrentHashMap<>();
-        @Override public Contract contract(String tool) {
-            return tool.equals("example.read") ? new Contract("resource:string", "value:string", PERMISSIONS) : null;
-        }
         @Override public Decision decide(Request request) {
             UUID id = UUID.randomUUID();
             if (request.purpose().sends()) grants.put(id, request);
-            return new Decision(Verdict.ALLOW, 1, id);
+            return new Decision(java.util.Collections.nCopies(request.scopes().size(), Verdict.ALLOW), 1, id);
         }
         @Override public boolean consumeQuery(QueryUse use) {
             var request = grants.get(use.decisionId());
@@ -107,19 +105,16 @@ class AiPairedCancellationTest {
                 AiIntegrationProperties.BrowserCredential.HEADER, PERMISSIONS.stream().sorted().toList()).properties();
         var properties = new AiIntegrationProperties(true, original.browserCredential(), "system-a", "urn:broker-tests:system-a",
                 original.gatewayBaseUrl(), original.serviceTokenFile(), original.actorPrivateJwkFile(), credential,
-                original.delegationKeyFile(), PERMISSIONS.stream().sorted().toList(), "EQP_READ",
-                List.of(new AiIntegrationProperties.Tool("example.read", PERMISSIONS.stream().sorted().toList())));
+                original.delegationKeyFile(), "EQP_READ");
         var budget = AiResourceBudgetTest.budget(properties, 100, 20, 8, 0);
         var protocol1 = new AiIntegrationProperties(true, budget.browserCredential(), budget.systemId(), budget.issuer(),
                 budget.gatewayBaseUrl(), budget.serviceTokenFile(), budget.actorPrivateJwkFile(), budget.gatewayTokenFile(),
-                budget.delegationKeyFile(), budget.permissionCodes(), budget.reviewPermission(), budget.tools(), budget.sse(),
+                budget.delegationKeyFile(), budget.reviewPermission(), budget.sse(),
                 budget.rpc(), budget.tool(), budget.database(), null,
                 new AiIntegrationProperties.Control(1, 1, 1, 65536, 212992, 4096, 2000));
         var values = new LinkedHashMap<String, Object>(AiResourceBudgetTest.settings(budget));
         values.put("nori.ai.integration.control.query-protocol-version", 1);
         values.put("nori.ai.integration.runtime.relay-payload-sha256", AiRuntimeResources.payloadHash(protocol1));
-        String revision = "paired-" + UUID.randomUUID();
-        values.put("nori.ai.host.registration-revision", revision);
         values.put("server.address", "127.0.0.1");
         values.put("server.port", 0);
         values.put("logging.level.root", "WARN");
@@ -133,12 +128,7 @@ class AiPairedCancellationTest {
         values.put(prefix + "actor-private-jwk-file", properties.actorPrivateJwkFile());
         values.put(prefix + "gateway-token-file", properties.gatewayTokenFile());
         values.put(prefix + "delegation-key-file", properties.delegationKeyFile());
-        values.put(prefix + "permission-codes[0]", "EQP_READ");
-        values.put(prefix + "permission-codes[1]", "MODEL_READ");
         values.put(prefix + "review-permission", "EQP_READ");
-        values.put(prefix + "tools[0].id", "example.read");
-        values.put(prefix + "tools[0].required-permissions[0]", "EQP_READ");
-        values.put(prefix + "tools[0].required-permissions[1]", "MODEL_READ");
         try (var context = new SpringApplicationBuilder(Host.class).web(WebApplicationType.SERVLET).properties(values)
                 .initializers(app -> app.getBeanFactory().registerSingleton("fixtureCalls", calls)).run()) {
             int port = ((WebServerApplicationContext) context).getWebServer().getPort();
@@ -152,7 +142,6 @@ class AiPairedCancellationTest {
             var check = new ProcessBuilder(python.toString(), "-m", "pytest", "-q",
                     "tests/integration/test_host_protocol1.py", "-k", selection).directory(broker.toFile())
                     .redirectErrorStream(true).redirectOutput(directory.resolve("paired-output.log").toFile());
-            check.environment().put("NORI_PAIRED_REGISTRATION_REVISION", revision);
             check.environment().put("NORI_PAIRED_HOST_URL", "http://127.0.0.1:" + port);
             check.environment().put("NORI_PAIRED_CREDENTIAL", credential.toString());
             check.environment().put("NORI_PAIRED_DELEGATIONS", delegations.toString());

@@ -39,7 +39,7 @@ class AiBrowserRelayTest {
     @BeforeAll void start() throws Exception {
         gateway = new PhaseTwoFixtures.Gateway();
         keys = PhaseTwoFixtures.keys(directory, gateway.base(), BrowserCredential.HEADER, List.of("AI_READ", "AI_REVIEW"));
-        app = new PhaseTwoFixtures.App(keys.properties());
+        app = new PhaseTwoFixtures.App(keys);
     }
     @BeforeEach void reset() {
         PhaseTwoFixtures.reset(); gateway.requests.clear(); gateway.status = 202;
@@ -206,7 +206,7 @@ class AiBrowserRelayTest {
             assertThat(app.send("POST", "/api/ai/v1/query", new byte[0]).statusCode()).isEqualTo(202);
             var request = gateway.requests.get(before);
             var claims = PhaseTwoFixtures.JSON.readTree(Base64.getUrlDecoder().decode(request.header("X-Actor-Assertion").split("\\.")[1]));
-            var expected = permissions.stream().filter(keys.properties().permissionCodes()::contains).sorted().toList();
+            var expected = permissions.stream().filter(keys.catalog().permissionCodes()::contains).sorted().toList();
             assertThat(claims.get("perm").toString()).isEqualTo(PhaseTwoFixtures.JSON.writeValueAsString(expected));
             assertThat(claims.get("pdg").asString()).isEqualTo(AiDelegationCodec.digest(Set.copyOf(expected)));
         }
@@ -214,7 +214,7 @@ class AiBrowserRelayTest {
 
     @Test void cookieCsrfIsStatelessPrefixFrontContractAndSecureOnHttps() throws Exception {
         var cookieKeys = PhaseTwoFixtures.keys(directory.resolve("cookie"), gateway.base(), BrowserCredential.COOKIE, List.of("AI_READ", "AI_REVIEW"));
-        try (var cookieApp = new PhaseTwoFixtures.App(cookieKeys.properties())) {
+        try (var cookieApp = new PhaseTwoFixtures.App(cookieKeys)) {
             var session = cookieApp.send("GET", "/api/ai/session", new byte[0]);
             var csrf = PhaseTwoFixtures.JSON.readTree(session.body()).get("csrf");
             assertThat(csrf.get("headerName").asString()).isEqualTo("X-Nori-AI-CSRF");

@@ -8,11 +8,16 @@ import ch.qos.logback.classic.Level;
 import ch.qos.logback.classic.Logger;
 import ch.qos.logback.classic.spi.ILoggingEvent;
 import ch.qos.logback.core.read.ListAppender;
+import com.nori.ai.integration.api.AiAccessDecisionProvider;
 import com.nori.ai.integration.api.AiRequestIdentityResolver;
+import com.nori.ai.integration.api.AiToolContract;
+import com.nori.ai.integration.security.AiActorSigner;
+import com.nori.ai.integration.web.AiAccessDecisionController;
 import com.nori.ai.integration.api.AiToolCall;
 import com.nori.ai.integration.api.AiToolHandler;
 import com.nori.ai.integration.api.AiToolRegistration;
 import com.nori.ai.integration.api.AiToolResult;
+import com.nori.ai.integration.config.AiContractCatalog;
 import com.nori.ai.integration.config.AiIntegrationProperties;
 import com.nori.ai.integration.config.AiIntegrationProperties.BrowserCredential;
 import com.nori.ai.integration.observability.AiRequestLog;
@@ -78,6 +83,8 @@ class AiInternalQueryTest {
         final AtomicInteger calls = new AtomicInteger();
         final AtomicReference<AiToolHandler> handler = new AtomicReference<>(call -> AiToolResultBoundaryTest.success());
         final AtomicReference<AiToolCall> input = new AtomicReference<>();
+        final List<AiToolRegistration> registrations;
+        final AiContractCatalog catalog;
         final AiInternalQueryController controller;
         final String token;
         Fixture(Path directory) throws Exception {
@@ -86,12 +93,12 @@ class AiInternalQueryTest {
             Path gateway = directory.resolve("gateway");
             token = java.util.UUID.randomUUID().toString(); Files.writeString(gateway, token);
             properties = new AiIntegrationProperties(true, original.browserCredential(), original.systemId(), original.issuer(), original.gatewayBaseUrl(),
-                    original.serviceTokenFile(), original.actorPrivateJwkFile(), gateway, original.delegationKeyFile(), original.permissionCodes(), "AI_REVIEW",
-                    List.of(new AiIntegrationProperties.Tool("example.read", List.of("AI_READ")), new AiIntegrationProperties.Tool("public.read", List.of())));
-            codec = new AiDelegationCodec(properties, clock);
-            controller = new AiInternalQueryController(properties, codec, dispatcher, new AiToolEnvelopeAssembler(),
-                    List.of(AiToolRegistration.of("example.read", call -> { calls.incrementAndGet(); input.set(call); return handler.get().handle(call); }),
-                            AiToolRegistration.of("public.read", call -> { calls.incrementAndGet(); input.set(call); return handler.get().handle(call); })), clock);
+                    original.serviceTokenFile(), original.actorPrivateJwkFile(), gateway, original.delegationKeyFile(), "AI_REVIEW");
+            registrations = List.of(AiToolRegistration.of("example.read", EXAMPLE_CONTRACT, call -> { calls.incrementAndGet(); input.set(call); return handler.get().handle(call); }),
+                    AiToolRegistration.of("public.read", PUBLIC_CONTRACT, call -> { calls.incrementAndGet(); input.set(call); return handler.get().handle(call); }));
+            catalog = new AiContractCatalog(properties.systemId(), "AI_REVIEW", registrations, List.of());
+            codec = new AiDelegationCodec(properties, catalog, clock);
+            controller = new AiInternalQueryController(properties, codec, dispatcher, new AiToolEnvelopeAssembler(), registrations, clock);
         }
         ObjectNode body() { return body(Set.of("AI_READ")); }
         ObjectNode body(Set<String> permissions) {
@@ -308,10 +315,55 @@ class AiInternalQueryTest {
         }
     }
 
+    static final AiToolContract EXAMPLE_CONTRACT = new AiToolContract("resource:string", "value:string", Set.of("AI_READ"));
+    static final AiToolContract PUBLIC_CONTRACT = new AiToolContract("self.v1", "value:string", Set.of());
+
+    /** 송신 승인 소비를 붙인 내부 조회 경계다. 제공자는 소비 요청을 기록하고 승인한다. */
+    static final class Consumption {
+        final List<AiAccessDecisionProvider.QueryUse> uses = new java.util.concurrent.CopyOnWriteArrayList<>();
+        final AiInternalQueryController controller;
+        Consumption(Fixture f) {
+            var provider = new AiAccessDecisionProvider() {
+                @Override public Decision decide(Request request) { throw new IllegalStateException("판정 호출 금지"); }
+                @Override public boolean consumeQuery(QueryUse use) { uses.add(use); return true; }
+            };
+            var access = new AiAccessDecisionController(f.properties, f.codec, new AiActorSigner(f.properties, f.catalog, f.codec, f.clock),
+                    provider, f.catalog, f.clock);
+            controller = new AiInternalQueryController(f.properties, f.codec, f.dispatcher, new AiToolEnvelopeAssembler(),
+                    f.registrations, f.clock, null, null, access);
+        }
+        MockHttpServletResponse send(Fixture f) throws Exception {
+            var request = f.request(f.body());
+            request.addHeader("X-Nori-AI-Approval", java.util.UUID.randomUUID().toString());
+            var response = new MockHttpServletResponse();
+            controller.handle(request, response);
+            return response;
+        }
+        String bound(int index) { return uses.get(index).contractDigest(); }
+    }
+
+    @Test void consumptionDoesNotRequireRegistrationRevision() throws Exception {
+        try (var f = new Fixture(directory)) {
+            var consumption = new Consumption(f);
+            var response = consumption.send(f);
+            assertThat(response.getStatus()).isEqualTo(200);
+            assertThat(PhaseTwoFixtures.JSON.readTree(response.getContentAsByteArray()).get("status").asString()).isEqualTo("SUCCESS");
+            assertThat(consumption.uses).hasSize(1);
+        }
+    }
+
+    @Test void consumptionBindsCurrentContractDigest() throws Exception {
+        try (var f = new Fixture(directory)) {
+            var consumption = new Consumption(f);
+            assertThat(consumption.send(f).getStatus()).isEqualTo(200);
+            assertThat(consumption.bound(0)).isEqualTo(EXAMPLE_CONTRACT.digest("example.read"));
+        }
+    }
+
     @Test void emptyToolsWithoutTokenDenyAuthenticationAndInternalMacFailureIs503() throws Exception {
         try (var f = new Fixture(directory)) {
             var p = f.properties;
-            var empty = new AiIntegrationProperties(true, p.browserCredential(), p.systemId(), p.issuer(), p.gatewayBaseUrl(), p.serviceTokenFile(), p.actorPrivateJwkFile(), null, p.delegationKeyFile(), p.permissionCodes(), p.reviewPermission(), List.of());
+            var empty = new AiIntegrationProperties(true, p.browserCredential(), p.systemId(), p.issuer(), p.gatewayBaseUrl(), p.serviceTokenFile(), p.actorPrivateJwkFile(), null, p.delegationKeyFile(), p.reviewPermission());
             var controller = new AiInternalQueryController(empty, f.codec, f.dispatcher, new AiToolEnvelopeAssembler(), List.of(), f.clock);
             var response = new MockHttpServletResponse(); controller.handle(f.request(f.body()), response);
             assertFailure(response, 401, "SERVICE_AUTH_INVALID", "DENIED");
@@ -342,11 +394,11 @@ class AiInternalQueryTest {
         public static void main(String[] args) throws Exception {
             var input = PhaseTwoFixtures.JSON.readTree(System.in);
             var p = new AiIntegrationProperties(true, BrowserCredential.COOKIE, "Example_1", "issuer", "http://127.0.0.1:1", null, null,
-                    Path.of(input.get("gateway").asString()), Path.of(input.get("key").asString()), List.of("AI_READ", "AI_REVIEW"), "AI_REVIEW",
-                    List.of(new AiIntegrationProperties.Tool("example.read", List.of("AI_READ"))));
-            var clock = new MutableClock(); var codec = new AiDelegationCodec(p, clock);
+                    Path.of(input.get("gateway").asString()), Path.of(input.get("key").asString()), "AI_REVIEW");
+            var registrations = List.of(AiToolRegistration.of("example.read", EXAMPLE_CONTRACT, call -> AiToolResultBoundaryTest.success()));
+            var clock = new MutableClock(); var codec = new AiDelegationCodec(p, new AiContractCatalog("Example_1", "AI_REVIEW", registrations, List.of()), clock);
             try (var dispatcher = new AiToolDispatcher(clock, 8, 0, java.time.Duration.ofSeconds(60))) {
-                var controller = new AiInternalQueryController(p, codec, dispatcher, new AiToolEnvelopeAssembler(), List.of(AiToolRegistration.of("example.read", call -> AiToolResultBoundaryTest.success())), clock);
+                var controller = new AiInternalQueryController(p, codec, dispatcher, new AiToolEnvelopeAssembler(), registrations, clock);
                 var statuses = new ArrayList<Integer>();
                 var server = com.sun.net.httpserver.HttpServer.create(new java.net.InetSocketAddress("127.0.0.1", 0), 0);
                 try (var workers = Executors.newSingleThreadExecutor(Thread.ofPlatform().name("phase3-process-http").factory());
@@ -387,7 +439,7 @@ class AiInternalQueryTest {
     static class Host {
         @Bean org.springframework.beans.factory.SmartInitializingSingleton noDatabase(com.nori.ai.integration.config.AiRuntimeResources resources){return resources::verifyDatabaseNotUsed;}
         @Bean AiRequestIdentityResolver resolver() { return request -> { HOST_RESOLVES.incrementAndGet(); throw new IllegalStateException("호출 금지"); }; }
-        @Bean AiToolRegistration registration() { return AiToolRegistration.of("example.read", call -> { HOST_HANDLES.incrementAndGet(); return AiToolResultBoundaryTest.success(); }); }
+        @Bean AiToolRegistration registration() { return AiToolRegistration.of("example.read", EXAMPLE_CONTRACT, call -> { HOST_HANDLES.incrementAndGet(); return AiToolResultBoundaryTest.success(); }); }
         @Bean @Order(Ordered.LOWEST_PRECEDENCE) SecurityFilterChain business(HttpSecurity http) throws Exception {
             return http.authorizeHttpRequests(auth -> auth.anyRequest().denyAll()).build();
         }
@@ -399,13 +451,12 @@ class AiInternalQueryTest {
             properties.put(prefix + "enabled", true); properties.put(prefix + "system-id", p.systemId()); properties.put(prefix + "issuer", p.issuer());
             properties.put(prefix + "gateway-base-url", gateway.base()); properties.put(prefix + "service-token-file", p.serviceTokenFile().toString()); properties.put(prefix + "actor-private-jwk-file", p.actorPrivateJwkFile().toString());
             properties.put(prefix + "gateway-token-file", p.gatewayTokenFile().toString()); properties.put(prefix + "delegation-key-file", p.delegationKeyFile().toString());
-            properties.put(prefix + "permission-codes[0]", "AI_READ"); properties.put(prefix + "permission-codes[1]", "AI_REVIEW"); properties.put(prefix + "review-permission", "AI_REVIEW");
-            properties.put(prefix + "tools[0].id", "example.read"); properties.put(prefix + "tools[0].required-permissions[0]", "AI_READ");
+            properties.put(prefix + "review-permission", "AI_REVIEW");
             properties.putAll(AiResourceBudgetTest.settings(AiResourceBudgetTest.defaults()));
             HOST_RESOLVES.set(0); HOST_HANDLES.set(0);
             try (var context = new SpringApplicationBuilder(Host.class).web(WebApplicationType.SERVLET).properties(properties).run(); var client = java.net.http.HttpClient.newHttpClient()) {
                 String base = "http://127.0.0.1:" + ((WebServerApplicationContext) context).getWebServer().getPort();
-                var now = Clock.systemUTC(); var codec = new AiDelegationCodec(p, now);
+                var now = Clock.systemUTC(); var codec = new AiDelegationCodec(p, f.catalog, now);
                 var body = f.body(); body.put("version","2");body.put("delegationId", codec.issue("actor_SECRET_MARKER", Set.of("AI_READ"))).put("deadline", now.instant().plusSeconds(10).toString());
                 var request = java.net.http.HttpRequest.newBuilder(java.net.URI.create(base + AiInternalQueryController.PATH))
                         .header("X-AI-Call-Id",java.util.UUID.randomUUID().toString()).header("X-AI-Call-Ticket","t".repeat(43)).header("Content-Type", "application/json").header("Authorization", "Bearer " + f.token).header("Cookie", "JSESSIONID=ignored; token=SECRET_MARKER")

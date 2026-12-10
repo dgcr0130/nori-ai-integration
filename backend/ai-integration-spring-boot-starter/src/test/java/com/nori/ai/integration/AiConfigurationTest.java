@@ -3,12 +3,15 @@ package com.nori.ai.integration;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+import com.nori.ai.integration.api.AiDocumentScopeRegistration;
 import com.nori.ai.integration.api.AiRequestIdentity;
 import com.nori.ai.integration.api.AiRequestIdentityResolver;
 import com.nori.ai.integration.api.AiToolCall;
+import com.nori.ai.integration.api.AiToolContract;
 import com.nori.ai.integration.api.AiToolItem;
 import com.nori.ai.integration.api.AiToolRegistration;
 import com.nori.ai.integration.api.AiToolResult;
+import com.nori.ai.integration.config.AiContractCatalog;
 import com.nori.ai.integration.config.AiIntegrationAutoConfiguration;
 import com.nori.ai.integration.config.AiIntegrationProperties;
 import java.io.IOException;
@@ -96,8 +99,6 @@ class AiConfigurationTest {
         valid.put(PREFIX + "service-token-file", file("service-token", " \r\n" + TOKEN_MARKER + "\t\n").toString());
         valid.put(PREFIX + "actor-private-jwk-file", file("actor.jwk", jwk).toString());
         valid.put(PREFIX + "delegation-key-file", file("delegation-key", "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA").toString());
-        valid.put(PREFIX + "permission-codes[0]", "AI_READ");
-        valid.put(PREFIX + "permission-codes[1]", "AI_REVIEW");
         valid.put(PREFIX + "review-permission", "AI_REVIEW");
         valid.putAll(AiResourceBudgetTest.settings(AiResourceBudgetTest.defaults()));
     }
@@ -130,21 +131,19 @@ class AiConfigurationTest {
             assertThat(context).hasNotFailed();
             assertThat(context.containsBean("aiHostSecurityChainValidator")).isFalse();
             AiIntegrationProperties properties = context.getBean(AiIntegrationProperties.class);
-            assertThat(properties.tools()).isEmpty();
             assertThat(properties.browserCredential()).isEqualTo(AiIntegrationProperties.BrowserCredential.COOKIE);
-            assertThatThrownBy(() -> properties.permissionCodes().add("OTHER")).isInstanceOf(UnsupportedOperationException.class);
-            assertThatThrownBy(() -> properties.tools().add(new AiIntegrationProperties.Tool("x", List.of())))
-                    .isInstanceOf(UnsupportedOperationException.class);
+            var catalog = context.getBean(AiContractCatalog.class);
+            assertThat(catalog.permissionCodes()).containsExactly("AI_REVIEW");
+            assertThatThrownBy(() -> catalog.permissionCodes().add("OTHER")).isInstanceOf(UnsupportedOperationException.class);
         });
     }
 
     @Test
     void headerCredentialAndMaximumPermissionTableStart() {
         valid.put(PREFIX + "browser-credential", "HEADER");
-        for (int index = 2; index < 256; index++) valid.put(PREFIX + "permission-codes[" + index + "]", "CODE_" + index);
-        configured(valid).run(context -> {
+        configured(valid).withBean("scope", AiDocumentScopeRegistration.class, () -> scope(255)).run(context -> {
             assertThat(context).hasNotFailed();
-            assertThat(context.getBean(AiIntegrationProperties.class).permissionCodes()).hasSize(256);
+            assertThat(context.getBean(AiContractCatalog.class).permissionCodes()).hasSize(256);
         });
     }
 
@@ -173,8 +172,8 @@ class AiConfigurationTest {
                 new String[]{"gateway-base-url", "https://gateway.test/path"}, new String[]{"gateway-base-url", "https://gateway.test/"},
                 new String[]{"gateway-base-url", "https://gateway.test?query"}, new String[]{"gateway-base-url", "https://gateway.test#fragment"},
                 new String[]{"gateway-base-url", "https://gateway.test:99999"}, new String[]{"gateway-base-url", "http://"},
-                new String[]{"permission-codes[0]", "lowercase"}, new String[]{"permission-codes[0]", "X".repeat(65)},
-                new String[]{"permission-codes[1]", "AI_READ"}, new String[]{"review-permission", "NOT_REGISTERED"},
+                new String[]{"review-permission", "lowercase"}, new String[]{"review-permission", "X".repeat(65)},
+                new String[]{"permission-codes[0]", "AI_READ"}, new String[]{"tools[0].id", "example.read"},
                 new String[]{"unknown-field", "unexpected"}, new String[]{"tools[0].id", "bad/id"});
     }
 
@@ -186,12 +185,9 @@ class AiConfigurationTest {
     }
 
     @Test
-    void permissionTableMustHaveOneTo256UniqueCodes() {
-        Map<String, Object> empty = new LinkedHashMap<>(valid);
-        empty.keySet().removeIf(key -> key.startsWith(PREFIX + "permission-codes"));
-        assertFailure(empty);
-        for (int index = 2; index < 257; index++) valid.put(PREFIX + "permission-codes[" + index + "]", "CODE_" + index);
-        assertFailure(valid);
+    void permissionTableComputedFromContractsIsLimitedTo256Codes() {
+        configured(valid).withBean("scope", AiDocumentScopeRegistration.class, () -> scope(256))
+                .run(context -> assertThat(context).hasFailed());
     }
 
     @ParameterizedTest(name = "[{index}]")
@@ -270,56 +266,50 @@ class AiConfigurationTest {
     }
 
     @Test
-    void matchingToolsAndHandlersStart() throws IOException {
-        addTool(valid, 0, "example.read", "AI_READ");
+    void registeredHandlersWithGatewayTokenStartAndDefineThePermissionTable() throws IOException {
         valid.put(PREFIX + "gateway-token-file", file("gateway-token", "fixture-gateway-token").toString());
         configured(valid).withBean("tool", AiToolRegistration.class, () -> registration("example.read"))
-                .run(context -> assertThat(context).hasNotFailed());
+                .run(context -> {
+                    assertThat(context).hasNotFailed();
+                    assertThat(context.getBean(AiContractCatalog.class).permissionCodes()).containsExactly("AI_READ", "AI_REVIEW");
+                });
     }
 
     @Test
-    void explicitEmptyToolsAndEmptyRequiredPermissionsAreAllowed() throws IOException {
-        valid.put(PREFIX + "tools", "");
-        configured(valid).run(context -> assertThat(context).hasNotFailed());
-        valid.remove(PREFIX + "tools");
-        valid.put(PREFIX + "tools[0].id", "example.read");
-        valid.put(PREFIX + "tools[0].required-permissions", "");
+    void selfContractMayHaveNoRequiredPermissions() throws IOException {
         valid.put(PREFIX + "gateway-token-file", file("gateway-token", "fixture-gateway-token").toString());
-        configured(valid).withBean("tool", AiToolRegistration.class, () -> registration("example.read"))
+        configured(valid).withBean("tool", AiToolRegistration.class, () -> AiToolRegistration.of("self.read",
+                        new AiToolContract("self.v1", "value:string", Set.of()), call -> empty()))
                 .run(context -> assertThat(context).hasNotFailed());
-        valid.remove(PREFIX + "tools[0].required-permissions");
-        configured(valid).withBean("tool", AiToolRegistration.class, () -> registration("example.read"))
-                .run(context -> assertThat(context).hasFailed());
+        assertThatThrownBy(() -> new AiToolContract("resource:string", "value:string", Set.of()))
+                .isInstanceOf(IllegalArgumentException.class);
     }
 
     @Test
-    void handlerMismatchMissingTokenAndDuplicatesFail() throws IOException {
-        configured(valid).withBean("extra", AiToolRegistration.class, () -> registration("extra"))
+    void handlerWithoutGatewayTokenAndDuplicatesFail() throws IOException {
+        configured(valid).withBean("tool", AiToolRegistration.class, () -> registration("example.read"))
                 .run(context -> assertThat(context).hasFailed());
-        addTool(valid, 0, "example.read", "AI_READ");
-        assertFailure(valid);
         valid.put(PREFIX + "gateway-token-file", file("gateway-token", "fixture-gateway-token").toString());
-        assertFailure(valid);
-        configured(valid).withBean("wrong", AiToolRegistration.class, () -> registration("wrong"))
-                .run(context -> assertThat(context).hasFailed());
         configured(valid).withBean("tool1", AiToolRegistration.class, () -> registration("example.read"))
                 .withBean("tool2", AiToolRegistration.class, () -> registration("example.read"))
                 .run(context -> assertThat(context).hasFailed());
-        addTool(valid, 1, "example.read", "AI_READ");
-        assertFailure(valid);
+        configured(valid).withBean("scope1", AiDocumentScopeRegistration.class, () -> scope(1))
+                .withBean("scope2", AiDocumentScopeRegistration.class, () -> scope(2))
+                .run(context -> assertThat(context).hasFailed());
     }
 
     @Test
-    void unknownToolFieldsAndInvalidRequiredPermissionsFail() throws IOException {
-        addTool(valid, 0, "example.read", "NOT_REGISTERED");
-        valid.put(PREFIX + "gateway-token-file", file("gateway-token", "fixture-gateway-token").toString());
-        assertFailure(valid);
-        valid.put(PREFIX + "tools[0].required-permissions[0]", "AI_READ");
-        valid.put(PREFIX + "tools[0].required-permissions[1]", "AI_READ");
-        assertFailure(valid);
-        valid.remove(PREFIX + "tools[0].required-permissions[1]");
-        valid.put(PREFIX + "tools[0].description", "not-owned-here");
-        assertFailure(valid);
+    void invalidContractsAreRejectedAtRegistration() {
+        assertThatThrownBy(() -> new AiToolContract("resource:string", "value:string", Set.of("lowercase")))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> new AiToolContract("bad schema", "value:string", Set.of("AI_READ")))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> AiToolRegistration.of("document.user", new AiToolContract("document.user.v1", "permission.v1", Set.of("AI_READ")),
+                call -> empty())).isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> new AiDocumentScopeRegistration("example.read",
+                new AiToolContract("document.user.v1", "permission.v1", Set.of("AI_READ")))).isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> new AiDocumentScopeRegistration("document.user", new AiToolContract("self.v1", "permission.v1", Set.of())))
+                .isInstanceOf(IllegalArgumentException.class);
     }
 
     @Test
@@ -477,14 +467,19 @@ class AiConfigurationTest {
                 .addFirst(new MapPropertySource("fixture", new LinkedHashMap<>(settings))));
     }
 
-    private static void addTool(Map<String, Object> settings, int index, String id, String permission) {
-        settings.put(PREFIX + "tools[" + index + "].id", id);
-        settings.put(PREFIX + "tools[" + index + "].required-permissions[0]", permission);
+    private static AiToolRegistration registration(String id) {
+        return AiToolRegistration.of(id, new AiToolContract("resource:string", "value:string", Set.of("AI_READ")), call -> empty());
     }
 
-    private static AiToolRegistration registration(String id) {
-        return AiToolRegistration.of(id, call -> new AiToolResult(AiToolResult.Status.EMPTY, List.of(),
-                List.of(), List.of(), new AiToolResult.RetentionMeta(List.of(), List.of())));
+    private static AiToolResult empty() {
+        return new AiToolResult(AiToolResult.Status.EMPTY, List.of(), List.of(), List.of(), new AiToolResult.RetentionMeta(List.of(), List.of()));
+    }
+
+    /** CODE_0..CODE_(count-1)을 필수 권한으로 갖는 문서 구획이다. 검토 권한 AI_REVIEW와 합쳐 count+1개 표가 된다. */
+    private static AiDocumentScopeRegistration scope(int count) {
+        var codes = new HashSet<String>();
+        for (int index = 0; index < count; index++) codes.add("CODE_" + index);
+        return new AiDocumentScopeRegistration("document.fixture", new AiToolContract("document.fixture.v1", "permission.v1", codes));
     }
 
     private Path file(String name, String content) throws IOException {

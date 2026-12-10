@@ -1,5 +1,6 @@
 package com.nori.ai.integration.security;
 
+import com.nori.ai.integration.config.AiContractCatalog;
 import com.nori.ai.integration.config.AiIntegrationProperties;
 import java.io.ByteArrayOutputStream;
 import java.io.DataOutputStream;
@@ -29,9 +30,9 @@ public final class AiDelegationCodec {
     private final Clock clock;
     private final SecureRandom random = new SecureRandom();
 
-    public AiDelegationCodec(AiIntegrationProperties properties, Clock clock) {
+    public AiDelegationCodec(AiIntegrationProperties properties, AiContractCatalog catalog, Clock clock) {
         this.system = properties.systemId();
-        this.table = properties.permissionCodes().stream().sorted().toList();
+        this.table = catalog.permissionCodes();
         this.tableHash = hash(String.join("\n", table).getBytes(StandardCharsets.UTF_8));
         this.clock = clock;
         try { key = Base64.getUrlDecoder().decode(Files.readString(properties.delegationKeyFile()).strip()); }

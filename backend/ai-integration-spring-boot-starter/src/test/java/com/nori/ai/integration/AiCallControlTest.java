@@ -66,15 +66,15 @@ class AiCallControlTest {
         Pod(Gateway gateway,int concurrent,int queued){this(gateway,concurrent,queued,65536);}
         Pod(Gateway gateway,int concurrent,int queued,int buffer){
             var p=AiResourceBudgetTest.defaults();
-            p=new AiIntegrationProperties(p.enabled(),p.browserCredential(),p.systemId(),p.issuer(),gateway.base(),null,null,null,null,p.permissionCodes(),p.reviewPermission(),p.tools());
+            p=new AiIntegrationProperties(p.enabled(),p.browserCredential(),p.systemId(),p.issuer(),gateway.base(),null,null,null,null,p.reviewPermission());
             p=AiResourceBudgetTest.budget(p,100,20,concurrent,queued);
             if(buffer!=65536){
                 var control=new AiIntegrationProperties.Control(1,2,1,buffer,3*buffer+16384,4096,2000);
-                var draft=new AiIntegrationProperties(p.enabled(),p.browserCredential(),p.systemId(),p.issuer(),p.gatewayBaseUrl(),p.serviceTokenFile(),p.actorPrivateJwkFile(),p.gatewayTokenFile(),p.delegationKeyFile(),p.permissionCodes(),p.reviewPermission(),p.tools(),p.sse(),p.rpc(),p.tool(),p.database(),p.runtime(),control);
+                var draft=new AiIntegrationProperties(p.enabled(),p.browserCredential(),p.systemId(),p.issuer(),p.gatewayBaseUrl(),p.serviceTokenFile(),p.actorPrivateJwkFile(),p.gatewayTokenFile(),p.delegationKeyFile(),p.reviewPermission(),p.sse(),p.rpc(),p.tool(),p.database(),p.runtime(),control);
                 var metadata=new AiIntegrationProperties.Runtime(p.runtime().configRevision(),p.runtime().normalizedSha256(),AiRuntimeResources.payloadHash(draft),p.runtime().peakEvidenceSha256(),true);
-                p=new AiIntegrationProperties(p.enabled(),p.browserCredential(),p.systemId(),p.issuer(),p.gatewayBaseUrl(),p.serviceTokenFile(),p.actorPrivateJwkFile(),p.gatewayTokenFile(),p.delegationKeyFile(),p.permissionCodes(),p.reviewPermission(),p.tools(),p.sse(),p.rpc(),p.tool(),p.database(),metadata,control);
+                p=new AiIntegrationProperties(p.enabled(),p.browserCredential(),p.systemId(),p.issuer(),p.gatewayBaseUrl(),p.serviceTokenFile(),p.actorPrivateJwkFile(),p.gatewayTokenFile(),p.delegationKeyFile(),p.reviewPermission(),p.sse(),p.rpc(),p.tool(),p.database(),metadata,control);
             }
-            resources=new AiRuntimeResources(p);control=new AiCallControl(p,resources,Clock.systemUTC());dispatcher=new AiToolDispatcher(Clock.systemUTC(),resources);
+            resources=new AiRuntimeResources(p,List.of());control=new AiCallControl(p,resources,Clock.systemUTC());dispatcher=new AiToolDispatcher(Clock.systemUTC(),resources);
         }
         AiCallControl.Handle handle(){return handle(UUID.randomUUID().toString());}
         AiCallControl.Handle handle(String id){return control.register(id,"t".repeat(43),"a".repeat(64),"fixture-credential",Instant.now().plusSeconds(15));}

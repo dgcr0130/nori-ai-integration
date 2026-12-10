@@ -2,12 +2,15 @@ package example;
 
 import com.nori.ai.integration.api.AiAccessDecisionProvider;
 import com.nori.ai.integration.api.AiToolCall;
+import com.nori.ai.integration.api.AiToolContract;
 import com.nori.ai.integration.api.AiToolItem;
 import com.nori.ai.integration.api.AiToolResult;
 import com.nori.ai.integration.api.AiToolRegistration;
 import java.time.Instant;
 import java.time.OffsetDateTime;
 import java.time.ZoneOffset;
+import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -30,6 +33,10 @@ class HeaderRetention {
     static final String COMM = "demo.comm.events";
     static final String DLQ = "demo.dlq.entries";
     private static final Map<String, String> PERMISSIONS = Map.of(COMM, "DEMO_READ", DLQ, "DEMO_INCIDENT_READ");
+    // 3.10 contract-header.json의 도구 계약 정본과 같은 바이트여야 한다.
+    static AiToolContract contract(String tool) {
+        return new AiToolContract("resource:string,from:instant,to:instant", "observedAt:instant,summary:string", Set.of(PERMISSIONS.get(tool)));
+    }
     private static final JsonMapper JSON = JsonMapper.builder().build();
 
     @Bean(destroyMethod = "close")
@@ -45,8 +52,8 @@ class HeaderRetention {
     }
 
     @Bean RetentionStore exampleRetentionStore(DataSource retentionDataSource) { return new RetentionStore(retentionDataSource); }
-    @Bean AiToolRegistration exampleCommunication(RetentionStore store) { return AiToolRegistration.of(COMM, store::read); }
-    @Bean AiToolRegistration exampleDeadLetter(RetentionStore store) { return AiToolRegistration.of(DLQ, store::read); }
+    @Bean AiToolRegistration exampleCommunication(RetentionStore store) { return AiToolRegistration.of(COMM, contract(COMM), store::read); }
+    @Bean AiToolRegistration exampleDeadLetter(RetentionStore store) { return AiToolRegistration.of(DLQ, contract(DLQ), store::read); }
 
     static final class RetentionStore implements AiAccessDecisionProvider {
         private final JdbcTemplate jdbc;
@@ -64,35 +71,33 @@ class HeaderRetention {
                     """, String.class, subject));
         }
 
-        @Override public Contract contract(String tool) {
-            String permission = PERMISSIONS.get(tool);
-            return permission == null ? null : new Contract("resource:string,from:instant,to:instant",
-                    "observedAt:instant,summary:string", Set.of(permission));
-        }
-
         @Override public Decision decide(Request request) {
             return Objects.requireNonNull(transactions.execute(status -> {
                 long revision = lock();
                 UUID id = UUID.randomUUID();
-                if (!Instant.now().isBefore(request.expiresAt())) return new Decision(Verdict.DENY, revision, id);
-                Set<String> current = permissions(request.subject());
-                for (Scope scope : request.scopes()) {
-                    Contract contract = contract(scope.toolId());
-                    if (contract == null || !current.containsAll(contract.requiredPermissions())
-                            || !request.permissions().containsAll(contract.requiredPermissions())
-                            || !resource(scope.toolId(), scope.resourceId())
-                            || scope.rowId() != null && !row(scope)) return new Decision(Verdict.DENY, revision, id);
+                if (!Instant.now().isBefore(request.expiresAt())) {
+                    return new Decision(Collections.nCopies(request.scopes().size(), Verdict.DENY), revision, id);
                 }
-                if (request.purpose().sends() && jdbc.update("""
+                Set<String> current = permissions(request.subject());
+                var verdicts = new ArrayList<Verdict>();
+                for (Scope scope : request.scopes()) {
+                    boolean allowed = current.containsAll(scope.requiredPermissions())
+                            && request.permissions().containsAll(scope.requiredPermissions())
+                            && resource(scope.toolId(), scope.resourceId())
+                            && (scope.rowId() == null || row(scope));
+                    verdicts.add(allowed ? Verdict.ALLOW : Verdict.DENY);
+                }
+                // 송신 승인은 모든 범위가 ALLOW일 때만 원장에 남긴다. 기록 실패는 예외로 알려 스타터가 전체 UNKNOWN으로 닫는다.
+                if (request.purpose().sends() && !verdicts.contains(Verdict.DENY) && jdbc.update("""
                         INSERT INTO header_ai_approval(decision_id, system_id, subject, job_id, purpose, boundary_id,
-                            attempt, revision, expires_at, policy_revision, permission_digest, input_digest, scopes)
-                        SELECT ?,?,?,?,?,?,?,?,?,?,?,?,CAST(? AS jsonb) WHERE clock_timestamp() < ?
+                            attempt, expires_at, policy_revision, permission_digest, input_digest, scopes)
+                        SELECT ?,?,?,?,?,?,?,?,?,?,?,CAST(? AS jsonb) WHERE clock_timestamp() < ?
                         ON CONFLICT DO NOTHING
                         """, id, request.systemId(), request.subject(), request.jobId(), request.purpose().name(),
-                        request.boundaryId(), request.attempt(), request.registrationRevision(), time(request.expiresAt()),
+                        request.boundaryId(), request.attempt(), time(request.expiresAt()),
                         revision, request.permissionDigest(), request.inputDigest(), JSON.writeValueAsString(request.scopes()),
-                        time(request.expiresAt())) != 1) return new Decision(Verdict.DENY, revision, id);
-                return new Decision(Verdict.ALLOW, revision, id);
+                        time(request.expiresAt())) != 1) throw new IllegalStateException("송신 승인 원장을 기록하지 못했습니다.");
+                return new Decision(verdicts, revision, id);
             }));
         }
 
@@ -105,12 +110,12 @@ class HeaderRetention {
                         INSERT INTO header_ai_consumption(decision_id)
                         SELECT a.decision_id FROM header_ai_approval a
                         WHERE a.decision_id = ? AND a.system_id = ? AND a.subject = ? AND a.job_id = ?
-                          AND a.permission_digest = ? AND a.input_digest = ? AND a.purpose = 'QUERY_SEND' AND a.revision = ?
-                          AND a.scopes->0->>'toolId' = ? AND a.scopes->0->>'resourceId' = ?
+                          AND a.permission_digest = ? AND a.input_digest = ? AND a.purpose = 'QUERY_SEND'
+                          AND a.scopes->0->>'contractDigest' = ? AND a.scopes->0->>'toolId' = ? AND a.scopes->0->>'resourceId' = ?
                           AND clock_timestamp() < a.expires_at
                         ON CONFLICT DO NOTHING
                         """, use.decisionId(), use.systemId(), use.subject(), use.jobId(),
-                        use.permissionDigest(), use.inputDigest(), use.registrationRevision(), use.toolId(), name) == 1;
+                        use.permissionDigest(), use.inputDigest(), use.contractDigest(), use.toolId(), name) == 1;
             }));
         }
 
@@ -127,7 +132,7 @@ class HeaderRetention {
             if (!from.isBefore(to)) return failure(AiToolResult.Status.FAILED);
             return transactions.execute(status -> {
                 lock();
-                var required = contract(call.toolId()).requiredPermissions();
+                var required = Set.of(PERMISSIONS.get(call.toolId()));
                 if (!call.permissionCodes().containsAll(required) || !permissions(call.subject()).containsAll(required)
                         || !resource(call.toolId(), resource)) return failure(AiToolResult.Status.DENIED);
                 boolean complete = Boolean.TRUE.equals(jdbc.queryForObject("""

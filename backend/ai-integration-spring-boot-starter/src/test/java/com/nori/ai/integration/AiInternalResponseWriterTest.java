@@ -26,7 +26,7 @@ class AiInternalResponseWriterTest {
     }
     static MockHttpServletRequest request(){var request=new MockHttpServletRequest("POST","/internal/ai/v1/query");request.setAsyncSupported(true);return request;}
     @Test void unconsumedOutputKeepsConnectionAndDrainReservationAfterWorkFinished()throws Exception{
-        var resources=new AiRuntimeResources(AiResourceBudgetTest.budget(AiResourceBudgetTest.defaults(),20,20,1,1));
+        var resources=new AiRuntimeResources(AiResourceBudgetTest.budget(AiResourceBudgetTest.defaults(),20,20,1,1),java.util.List.of());
         try(var writer=new AiInternalResponseWriter(resources,Clock.systemUTC())){
             var request=request();var response=new Output();var closed=new AtomicInteger();byte[] bytes="결과 원문".getBytes(java.nio.charset.StandardCharsets.UTF_8);
             var reservation=writer.reserve(request);reservation.send(request,response,Instant.now().plusSeconds(10),()->new Response(200,null,bytes),TIMEOUT,closed::incrementAndGet);reservation.close();
@@ -38,7 +38,7 @@ class AiInternalResponseWriterTest {
         }
     }
     @Test void timeoutClosesHttpButIgnoringWorkKeepsItsReservationUntilFinally()throws Exception{
-        var resources=new AiRuntimeResources(AiResourceBudgetTest.defaults());
+        var resources=new AiRuntimeResources(AiResourceBudgetTest.defaults(),java.util.List.of());
         try(var writer=new AiInternalResponseWriter(resources,Clock.systemUTC())){
             var request=request();var response=new Output();response.ready.set(true);var entered=new CountDownLatch(1);var release=new CountDownLatch(1);var closed=new AtomicInteger();
             var reservation=writer.reserve(request);
@@ -52,7 +52,7 @@ class AiInternalResponseWriterTest {
         }
     }
     @Test void unsupportedServletAndInitializationFailureNeverLeaveReservation(){
-        var resources=new AiRuntimeResources(AiResourceBudgetTest.defaults());
+        var resources=new AiRuntimeResources(AiResourceBudgetTest.defaults(),java.util.List.of());
         try(var writer=new AiInternalResponseWriter(resources,Clock.systemUTC())){
             var unsupported=request();unsupported.setAsyncSupported(false);assertThatThrownBy(()->writer.reserve(unsupported)).isInstanceOf(Failure.class);assertThat(writer.activeConnections()).isZero();
             var request=request();var response=new Output();response.broken=true;var calls=new AtomicInteger();var closed=new AtomicInteger();

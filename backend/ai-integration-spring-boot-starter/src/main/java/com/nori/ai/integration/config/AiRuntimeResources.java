@@ -19,11 +19,12 @@ public final class AiRuntimeResources implements org.springframework.context.Sma
     private final java.util.List<java.util.function.BooleanSupplier> occupants=new java.util.concurrent.CopyOnWriteArrayList<>();
     private final java.util.List<Runnable> stopAccepting=new java.util.concurrent.CopyOnWriteArrayList<>();
     private volatile boolean running=true;
-    public AiRuntimeResources(AiIntegrationProperties properties) {
+    /** 처리기 등록이 없으면 업무 DB를 쓰지 않으므로 DB 예산 검증 없이 준비된다. */
+    public AiRuntimeResources(AiIntegrationProperties properties, java.util.List<com.nori.ai.integration.api.AiToolRegistration> registrations) {
         this.properties = properties;
         validate(properties);
         metadata = properties.runtime();
-        databaseVerified = properties.database()==null||properties.tools().isEmpty();
+        databaseVerified = properties.database()==null||registrations.isEmpty();
     }
     public AiIntegrationProperties properties() { return properties; }
     public boolean ready() { return transportReady(); }

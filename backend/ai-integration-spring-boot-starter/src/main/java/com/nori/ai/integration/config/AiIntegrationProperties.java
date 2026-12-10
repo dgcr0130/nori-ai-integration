@@ -20,7 +20,6 @@ import java.security.spec.ECPrivateKeySpec;
 import java.security.spec.ECPublicKeySpec;
 import java.util.Base64;
 import java.util.HashSet;
-import java.util.List;
 import java.util.Locale;
 import java.util.Properties;
 import java.util.Set;
@@ -44,7 +43,7 @@ public record AiIntegrationProperties(
         @DefaultValue("COOKIE") BrowserCredential browserCredential,
         String systemId, String issuer, String gatewayBaseUrl,
         Path serviceTokenFile, Path actorPrivateJwkFile, Path gatewayTokenFile, Path delegationKeyFile,
-        List<String> permissionCodes, String reviewPermission, List<Tool> tools,
+        String reviewPermission,
         Sse sse, Rpc rpc, ToolBudget tool, Database database, Runtime runtime, Control control,
         AdmissionOrigin admissionOrigin) {
     private static final Pattern WHITESPACE = Pattern.compile("\\s");
@@ -56,8 +55,6 @@ public record AiIntegrationProperties(
     @org.springframework.boot.context.properties.bind.ConstructorBinding
     public AiIntegrationProperties {
         if (admissionOrigin == null) admissionOrigin = new AdmissionOrigin(false, 0, null);
-        permissionCodes = permissionCodes == null ? List.of() : List.copyOf(permissionCodes);
-        tools = tools == null ? List.of() : List.copyOf(tools);
         if(sse==null)sse=new Sse(64,65536,java.time.Duration.ofSeconds(180));
         if(rpc==null)rpc=new Rpc(64,65536);
         if(tool==null)tool=new ToolBudget(8,0,java.time.Duration.ofSeconds(60));
@@ -66,22 +63,22 @@ public record AiIntegrationProperties(
 
     public AiIntegrationProperties(boolean enabled, BrowserCredential browserCredential, String systemId, String issuer,
             String gatewayBaseUrl, Path serviceTokenFile, Path actorPrivateJwkFile, Path gatewayTokenFile,
-            Path delegationKeyFile, List<String> permissionCodes, String reviewPermission, List<Tool> tools) {
+            Path delegationKeyFile, String reviewPermission) {
         this(enabled, browserCredential, systemId, issuer, gatewayBaseUrl, serviceTokenFile, actorPrivateJwkFile,
-                gatewayTokenFile, delegationKeyFile, permissionCodes, reviewPermission, tools, null, null, null, null, null);
+                gatewayTokenFile, delegationKeyFile, reviewPermission, null, null, null, null, null);
     }
     public AiIntegrationProperties(boolean enabled,BrowserCredential browserCredential,String systemId,String issuer,String gatewayBaseUrl,
-            Path serviceTokenFile,Path actorPrivateJwkFile,Path gatewayTokenFile,Path delegationKeyFile,List<String> permissionCodes,String reviewPermission,List<Tool> tools,
+            Path serviceTokenFile,Path actorPrivateJwkFile,Path gatewayTokenFile,Path delegationKeyFile,String reviewPermission,
             Sse sse,Rpc rpc,ToolBudget tool,Database database,Runtime runtime){
-        this(enabled,browserCredential,systemId,issuer,gatewayBaseUrl,serviceTokenFile,actorPrivateJwkFile,gatewayTokenFile,delegationKeyFile,permissionCodes,reviewPermission,tools,sse,rpc,tool,database,runtime,
+        this(enabled,browserCredential,systemId,issuer,gatewayBaseUrl,serviceTokenFile,actorPrivateJwkFile,gatewayTokenFile,delegationKeyFile,reviewPermission,sse,rpc,tool,database,runtime,
             rpc==null?null:new Control(1,2,1,Math.max(512,Math.min(65536,rpc.bufferBytesPerConnection())),3*Math.max(512,Math.min(65536,rpc.bufferBytesPerConnection()))+16384,4096,(int)Math.max(1,Math.min(2000,tool.queueWaitLimit().toMillis()))));
     }
     public AiIntegrationProperties(boolean enabled, BrowserCredential browserCredential, String systemId, String issuer,
             String gatewayBaseUrl, Path serviceTokenFile, Path actorPrivateJwkFile, Path gatewayTokenFile,
-            Path delegationKeyFile, List<String> permissionCodes, String reviewPermission, List<Tool> tools,
+            Path delegationKeyFile, String reviewPermission,
             Sse sse, Rpc rpc, ToolBudget tool, Database database, Runtime runtime, Control control) {
         this(enabled, browserCredential, systemId, issuer, gatewayBaseUrl, serviceTokenFile, actorPrivateJwkFile,
-                gatewayTokenFile, delegationKeyFile, permissionCodes, reviewPermission, tools, sse, rpc, tool, database,
+                gatewayTokenFile, delegationKeyFile, reviewPermission, sse, rpc, tool, database,
                 runtime, control, null);
     }
 
@@ -110,38 +107,23 @@ public record AiIntegrationProperties(
 
     public enum BrowserCredential { COOKIE, HEADER }
 
-    public record Tool(String id, List<String> requiredPermissions) {
-        public Tool {
-            requiredPermissions = requiredPermissions == null ? null : List.copyOf(requiredPermissions);
-        }
-    }
-
     void validate() {
         require(systemId != null && systemId.matches("[A-Za-z0-9][A-Za-z0-9_-]{0,63}"), "system-id 형식");
         require(issuer != null && !issuer.isBlank() && issuer.codePointCount(0, issuer.length()) <= 128,
                 "issuer는 1~128자");
         validateGatewayUrl();
         require(browserCredential != null, "browser-credential은 COOKIE 또는 HEADER");
-        require(!permissionCodes.isEmpty() && permissionCodes.size() <= 256, "permission-codes는 1~256개");
-        Set<String> permissions = validatePermissionCodes(permissionCodes, "permission-codes");
-        require(reviewPermission != null && permissions.contains(reviewPermission),
-                "review-permission은 permission-codes에 포함");
-        Set<String> ids = new HashSet<>();
-        for (Tool tool : tools) {
-            require(tool.id() != null && tool.id().matches("[A-Za-z0-9_.-]{1,128}"), "tools.id 형식");
-            require(ids.add(tool.id()), "tools.id 중복 금지");
-            require(tool.requiredPermissions() != null, "tools.required-permissions 필수");
-            Set<String> required = validatePermissionCodes(tool.requiredPermissions(), "tools.required-permissions");
-            require(permissions.containsAll(required), "tools.required-permissions는 permission-codes에 포함");
-        }
+        require(reviewPermission != null && reviewPermission.matches("[A-Z0-9_]{1,64}"), "review-permission 코드 형식");
         readToken(serviceTokenFile, "service-token-file");
         validatePrivateJwk(readFile(actorPrivateJwkFile, "actor-private-jwk-file"));
         decodeKey(readFile(delegationKeyFile, "delegation-key-file").strip(), "delegation-key-file");
-        if (!tools.isEmpty()) {
-            readToken(gatewayTokenFile, "gateway-token-file");
-        } else if (gatewayTokenFile != null) {
-            readToken(gatewayTokenFile, "gateway-token-file");
-        }
+        // 처리기 등록이 있을 때의 필수 여부는 등록 Bean을 아는 자동 구성 검증이 확인한다.
+        if (gatewayTokenFile != null) readToken(gatewayTokenFile, "gateway-token-file");
+    }
+
+    /** 처리기 등록이 있는 활성 연동은 브로커→호스트 내부 자격이 필수다. */
+    void requireGatewayToken() {
+        readToken(gatewayTokenFile, "gateway-token-file");
     }
 
     private void validateGatewayUrl() {
@@ -155,15 +137,6 @@ public record AiIntegrationProperties(
         } catch (URISyntaxException exception) {
             throw invalid("gateway-base-url 주소 형식");
         }
-    }
-
-    private static Set<String> validatePermissionCodes(List<String> codes, String key) {
-        Set<String> seen = new HashSet<>();
-        for (String code : codes) {
-            require(code != null && code.matches("[A-Z0-9_]{1,64}"), key + " 코드 형식");
-            require(seen.add(code), key + " 중복 금지");
-        }
-        return seen;
     }
 
     private static void readToken(Path path, String key) {

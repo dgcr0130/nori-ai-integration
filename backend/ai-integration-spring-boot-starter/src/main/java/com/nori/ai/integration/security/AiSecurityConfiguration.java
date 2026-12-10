@@ -5,9 +5,10 @@ import com.nori.ai.integration.api.AiRequestIdentityResolver;
 import com.nori.ai.integration.web.AiAdmissionOriginController;
 import com.nori.ai.integration.api.AiAccessDecisionProvider;
 import com.nori.ai.integration.web.AiAccessDecisionController;
+import com.nori.ai.integration.web.AiContractController;
 import org.springframework.beans.factory.ObjectProvider;
-import org.springframework.beans.factory.annotation.Value;
 import com.nori.ai.integration.api.AiToolRegistration;
+import com.nori.ai.integration.config.AiContractCatalog;
 import com.nori.ai.integration.config.AiIntegrationProperties;
 import com.nori.ai.integration.config.AiRuntimeResources;
 import com.nori.ai.integration.observability.AiRequestLog;
@@ -52,9 +53,9 @@ public class AiSecurityConfiguration {
     // 내부 체인을 추가할 때도 공통 jar의 체인 이름은 이 집합에서 함께 관리한다.
     private static final Set<String> INTEGRATION_CHAIN_BEAN_NAMES = Set.of("aiBrowserSecurityFilterChain", "aiInternalSecurityFilterChain");
 
-    @Bean SmartInitializingSingleton aiRuntimeDatabaseVerifier(AiRuntimeResources resources,ConfigurableListableBeanFactory beans) {
+    @Bean SmartInitializingSingleton aiRuntimeDatabaseVerifier(AiRuntimeResources resources,List<AiToolRegistration> registrations,ConfigurableListableBeanFactory beans) {
         return ()->{
-            if(resources.properties().tools().isEmpty()||resources.properties().database()==null)return;
+            if(registrations.isEmpty()||resources.properties().database()==null)return;
             var sources=beans.getBeansOfType(javax.sql.DataSource.class);
             if(sources.size()!=1)return;
             var source=sources.values().iterator().next();
@@ -63,7 +64,7 @@ public class AiSecurityConfiguration {
             catch(ReflectiveOperationException unavailable){throw new IllegalStateException("AI 업무 DB 실제 풀 예산을 확인할 수 없습니다.",unavailable);}
         };
     }
-    @Bean AiRuntimeResources aiRuntimeResources(AiIntegrationProperties properties) { return new AiRuntimeResources(properties); }
+    @Bean AiRuntimeResources aiRuntimeResources(AiIntegrationProperties properties, List<AiToolRegistration> registrations) { return new AiRuntimeResources(properties, registrations); }
     @Bean AiToolDispatcher aiToolDispatcher(AiRuntimeResources resources) { return new AiToolDispatcher(Clock.systemUTC(), resources); }
     @Bean AiCallControl aiCallControl(AiIntegrationProperties properties,AiRuntimeResources resources){return new AiCallControl(properties,resources,Clock.systemUTC());}
     @Bean AiInternalResponseWriter aiInternalResponseWriter(AiRuntimeResources resources){return new AiInternalResponseWriter(resources,Clock.systemUTC());}
@@ -75,23 +76,28 @@ public class AiSecurityConfiguration {
     }
 
     @Bean AiAccessDecisionController aiAccessDecisionController(AiIntegrationProperties properties, AiDelegationCodec codec,
-            AiActorSigner actors, ObjectProvider<AiAccessDecisionProvider> provider, List<AiToolRegistration> registrations,
-            @Value("${nori.ai.host.registration-revision:}") String registrationRevision) {
-        return new AiAccessDecisionController(properties, codec, actors, provider.getIfAvailable(), registrations, Clock.systemUTC(), registrationRevision);
+            AiActorSigner actors, ObjectProvider<AiAccessDecisionProvider> provider, AiContractCatalog catalog) {
+        return new AiAccessDecisionController(properties, codec, actors, provider.getIfAvailable(), catalog, Clock.systemUTC());
+    }
+    @Bean AiContractController aiContractController(AiIntegrationProperties properties, AiContractCatalog catalog) {
+        return new AiContractController(properties, catalog);
     }
 
     @Bean
     @Order(INTERNAL_ORDER)
     SecurityFilterChain aiInternalSecurityFilterChain(HttpSecurity http, AiInternalQueryController controller,
-            AiAccessDecisionController access) throws Exception {
+            AiAccessDecisionController access, AiContractController contract) throws Exception {
         Filter endpoint = (input, output, chain) -> {
             var request = (HttpServletRequest) input;
             var response = (HttpServletResponse) output;
-            if (AiBrowserController.path(request).equals(AiAccessDecisionController.PATH)) access.handle(request, response);
+            String path = AiBrowserController.path(request);
+            if (path.equals(AiAccessDecisionController.PATH)) access.handle(request, response);
+            else if (path.equals(AiContractController.PATH)) contract.handle(request, response);
             else controller.handle(request, response);
         };
         return http.securityMatcher(request -> request.getMethod().equals("POST")
-                        && Set.of(AiInternalQueryController.PATH, AiAccessDecisionController.PATH).contains(AiBrowserController.path(request)))
+                        && Set.of(AiInternalQueryController.PATH, AiAccessDecisionController.PATH).contains(AiBrowserController.path(request))
+                        || request.getMethod().equals("GET") && AiBrowserController.path(request).equals(AiContractController.PATH))
                 .sessionManagement(session -> session.sessionCreationPolicy(SessionCreationPolicy.STATELESS))
                 .requestCache(cache -> cache.disable()).securityContext(context -> context.disable())
                 .csrf(csrf -> csrf.disable()).headers(headers -> headers.cacheControl(cache -> cache.disable()))
@@ -109,14 +115,14 @@ public class AiSecurityConfiguration {
         };
     }
 
-    @Bean AiIdentityService aiIdentityService(AiRequestIdentityResolver resolver, AiIntegrationProperties properties) {
-        return new AiIdentityService(resolver, properties);
+    @Bean AiIdentityService aiIdentityService(AiRequestIdentityResolver resolver, AiContractCatalog catalog) {
+        return new AiIdentityService(resolver, catalog);
     }
-    @Bean AiDelegationCodec aiDelegationCodec(AiIntegrationProperties properties) {
-        return new AiDelegationCodec(properties, Clock.systemUTC());
+    @Bean AiDelegationCodec aiDelegationCodec(AiIntegrationProperties properties, AiContractCatalog catalog) {
+        return new AiDelegationCodec(properties, catalog, Clock.systemUTC());
     }
-    @Bean AiActorSigner aiActorSigner(AiIntegrationProperties properties, AiDelegationCodec codec) {
-        return new AiActorSigner(properties, codec, Clock.systemUTC());
+    @Bean AiActorSigner aiActorSigner(AiIntegrationProperties properties, AiContractCatalog catalog, AiDelegationCodec codec) {
+        return new AiActorSigner(properties, catalog, codec, Clock.systemUTC());
     }
     @Bean AiGatewayRelay aiGatewayRelay(AiIntegrationProperties properties, AiRuntimeResources resources) { return new AiGatewayRelay(properties, resources); }
     @Bean AiSseRelay aiSseRelay(AiGatewayRelay gateway, AiIdentityService identities) { return new AiSseRelay(gateway, identities); }

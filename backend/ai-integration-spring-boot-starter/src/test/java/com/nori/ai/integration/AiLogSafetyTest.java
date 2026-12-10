@@ -84,11 +84,37 @@ class AiLogSafetyTest {
         }
     }
 
+    @Test void everyAccessReasonIsLoggedWithoutException() throws Exception {
+        DIRECTORIES.add(directory);
+        var properties = PhaseTwoFixtures.keys(directory, "http://127.0.0.1:1", BrowserCredential.HEADER,
+                List.of("AI_READ", "AI_REVIEW")).properties();
+        var codes = List.of("NO_PROVIDER", "QUERY_PROTOCOL", "CONTRACT_STALE", "PERMISSION_CEILING", "PROVIDER_FAILED",
+                "PROVIDER_INVALID", "PROVIDER_UNKNOWN", "DEADLINE");
+        var logs = AiAccessDecisionTest.Harness.logs(() -> {
+            for (String code : codes) new AiRequestLog(properties).internal("access", 200, code, null, "example.read");
+        });
+        for (String code : codes) assertThat(logs).contains("stage=access httpStatus=200 code=" + code);
+    }
+
+    @Test void decisionReasonLogsExcludeSubjectResourceRowField() throws Exception {
+        DIRECTORIES.add(directory);
+        var h = new AiAccessDecisionTest.Harness(directory);
+        h.answer(List.of("UNKNOWN"));
+        var stale = h.scope("example.read", AiAccessDecisionTest.Harness.EXAMPLE, "RES_SECRET_MARKER", "row_SECRET_MARKER", "field_SECRET_MARKER");
+        stale.put("contractDigest", "0".repeat(64));
+        var body = h.body("RESULT_READ", AiAccessDecisionTest.Harness.TABLE, List.of(stale,
+                h.scope("example.read", AiAccessDecisionTest.Harness.EXAMPLE, "RES_SECRET_MARKER", "row_SECRET_MARKER", "value")));
+        var logs = AiAccessDecisionTest.Harness.logs(() -> assertThat(h.json(h.send(body)).get("verdicts").toString())
+                .isEqualTo("[\"UNKNOWN\",\"UNKNOWN\"]"));
+        assertThat(logs).contains("stage=access httpStatus=200 code=CONTRACT_STALE", "stage=access httpStatus=200 code=PROVIDER_UNKNOWN");
+        assertThat(logs).doesNotContain("SECRET_MARKER", "reader_1", (String) body.get("actorAssertion"));
+    }
+
     @Test void identitySignRelayRequestIdsAndSecretsAreSeparated() throws Exception {
         DIRECTORIES.add(directory); PhaseTwoFixtures.reset();
         try (var gateway = new PhaseTwoFixtures.Gateway()) {
             var keys = PhaseTwoFixtures.keys(directory, gateway.base(), BrowserCredential.HEADER, List.of("AI_READ", "AI_REVIEW"));
-            try (var app = new PhaseTwoFixtures.App(keys.properties())) {
+            try (var app = new PhaseTwoFixtures.App(keys)) {
                 var logger = (Logger) LoggerFactory.getLogger(AiRequestLog.class);
                 Level originalLevel = logger.getLevel();
                 var events = new ListAppender<ILoggingEvent>(); events.start(); logger.addAppender(events); logger.setLevel(Level.INFO);
@@ -167,7 +193,7 @@ class AiLogSafetyTest {
                 };
                 var streaming = AiResourceBudgetTest.budget(new com.nori.ai.integration.config.AiIntegrationProperties(true, BrowserCredential.HEADER,
                         props.systemId(), props.issuer(), gateway.base(), props.serviceTokenFile(), props.actorPrivateJwkFile(), null,
-                        props.delegationKeyFile(), props.permissionCodes(), props.reviewPermission(), List.of()), 35, 25, 2, 98);
+                        props.delegationKeyFile(), props.reviewPermission()), 35, 25, 2, 98);
                 var timers = new PhaseTwoFixtures.ManualTimers();
                 var executor = Executors.newSingleThreadExecutor(Thread.ofPlatform().name("phase2-timeout-test").factory());
                 try (var relay = new AiGatewayRelay(streaming, timers)) {

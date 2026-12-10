@@ -48,7 +48,7 @@ class AiToolQueueTest {
         } finally {release.countDown();}
     }
     @Test void startupAndExpiredInputsCannotRunHandler(){
-        var p=AiResourceBudgetTest.defaults();var resources=new AiRuntimeResources(p);resources.beginDrain();var called=new AtomicInteger();
+        var p=AiResourceBudgetTest.defaults();var resources=new AiRuntimeResources(p,List.of());resources.beginDrain();var called=new AtomicInteger();
         try(var dispatcher=new AiToolDispatcher(Clock.systemUTC(),resources)){
             assertThatThrownBy(()->dispatcher.execute(call->{called.incrementAndGet();return AiToolResultBoundaryTest.success();},Instant.now().plusSeconds(1),now->null)).isInstanceOf(Failure.class);
             assertThat(called.get()).isZero();

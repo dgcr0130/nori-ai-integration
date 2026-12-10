@@ -22,7 +22,7 @@ class Stage8RelayPayloadTest {
         var checked = new ArrayList<String>();
         try (var gateway = new PhaseTwoFixtures.Gateway()) {
             var keys = PhaseTwoFixtures.keys(directory, gateway.base(), BrowserCredential.HEADER, List.of("AI_READ", "AI_REVIEW"));
-            try (var app = new PhaseTwoFixtures.App(keys.properties())) {
+            try (var app = new PhaseTwoFixtures.App(keys)) {
                 for (var row : rows) {
                     if (!row.has("terminal")) continue;
                     String id = row.path("id").asString();

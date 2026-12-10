@@ -1,8 +1,11 @@
 package com.nori.ai.integration;
 
 import com.nori.ai.integration.admission.AiAdmissionOriginStore;
+import com.nori.ai.integration.api.AiDocumentScopeRegistration;
 import com.nori.ai.integration.api.AiRequestIdentity;
 import com.nori.ai.integration.api.AiRequestIdentityResolver;
+import com.nori.ai.integration.api.AiToolContract;
+import com.nori.ai.integration.config.AiContractCatalog;
 import com.nori.ai.integration.config.AiIntegrationProperties;
 import com.nori.ai.integration.security.AiActorSigner;
 import com.nori.ai.integration.security.AiDelegationCodec;
@@ -69,7 +72,13 @@ final class PhaseTwoFixtures {
 
     private PhaseTwoFixtures() {}
 
-    record Keys(AiIntegrationProperties properties, KeyPair pair) {}
+    record Keys(AiIntegrationProperties properties, AiContractCatalog catalog, KeyPair pair) {}
+    /** 표의 첫 코드를 검토 권한으로, 나머지를 문서 구획 하나의 필수 권한으로 두어 위임 권한 표가 정확히 table이 되게 한다. */
+    static AiContractCatalog catalog(String systemId, List<String> table) {
+        var rest = table.subList(1, table.size());
+        return new AiContractCatalog(systemId, table.getFirst(), List.of(), rest.isEmpty() ? List.of()
+                : List.of(new AiDocumentScopeRegistration("document.fixture", new AiToolContract("document.fixture.v1", "permission.v1", Set.copyOf(rest)))));
+    }
     static Keys keys(Path directory, String base, AiIntegrationProperties.BrowserCredential mode, List<String> permissions) throws Exception {
         System.out.println("PHASE2_TEMP_DIRECTORY=" + directory.toAbsolutePath());
         Files.createDirectories(directory);
@@ -85,8 +94,8 @@ final class PhaseTwoFixtures {
         Files.writeString(directory.resolve("actor"), JSON.writeValueAsString(Map.of("kty", "EC", "crv", "P-256", "alg", "ES256",
                 "kid", "fixture", "x", encode(pub.getW().getAffineX()), "y", encode(pub.getW().getAffineY()), "d", encode(priv.getS()))));
         return new Keys(AiResourceBudgetTest.budget(new AiIntegrationProperties(true, mode, "Example_1", "example-backend", base,
-                directory.resolve("service"), directory.resolve("actor"), null, directory.resolve("delegation"), permissions,
-                permissions.getFirst(), List.of()), 35, 25, 2, 98), pair);
+                directory.resolve("service"), directory.resolve("actor"), null, directory.resolve("delegation"),
+                permissions.getFirst()), 35, 25, 2, 98), catalog("Example_1", permissions), pair);
     }
     private static String encode(BigInteger value) {
         byte[] input = value.toByteArray();
@@ -204,13 +213,17 @@ final class PhaseTwoFixtures {
         @Bean AiRequestIdentityResolver resolver() {
             return request -> { RESOLVES.incrementAndGet(); return IDENTITY.get().apply(request); };
         }
-        @Bean @Primary AiActorSigner controlledSigner(AiIntegrationProperties properties, AiDelegationCodec codec) {
+        /** App이 넘긴 위임 권한 표 전체를 필수 권한으로 갖는 문서 구획이다. 검토 권한 AI_REVIEW와 합쳐 표가 그대로 유지된다. */
+        @Bean AiDocumentScopeRegistration fixtureScope(@org.springframework.beans.factory.annotation.Value("${fixture.permission-codes}") List<String> codes) {
+            return new AiDocumentScopeRegistration("document.fixture", new AiToolContract("document.fixture.v1", "permission.v1", Set.copyOf(codes)));
+        }
+        @Bean @Primary AiActorSigner controlledSigner(AiIntegrationProperties properties, AiContractCatalog catalog, AiDelegationCodec codec) {
             Clock clock = new Clock() {
                 @Override public java.time.ZoneId getZone() { return ZoneOffset.UTC; }
                 @Override public Clock withZone(java.time.ZoneId zone) { return this; }
                 @Override public Instant instant() { return SIGN_CLOCK.get().instant(); }
             };
-            return new AiActorSigner(properties, codec, clock);
+            return new AiActorSigner(properties, catalog, codec, clock);
         }
         @Bean ManualTimers testTimers() { return new ManualTimers(); }
         @Bean @Primary AiSseRelay controlledSse(AiGatewayRelay gateway, AiIdentityService identities, ManualTimers timers) {
@@ -251,10 +264,11 @@ final class PhaseTwoFixtures {
         final ConfigurableApplicationContext context;
         final String base;
         final HttpClient client = HttpClient.newBuilder().followRedirects(HttpClient.Redirect.NEVER).build();
-        App(AiIntegrationProperties properties) {
-            this(properties, Map.of(), null);
+        App(Keys keys) {
+            this(keys, Map.of(), null);
         }
-        App(AiIntegrationProperties properties, Map<String, Object> overrides, AiAdmissionOriginStore originStore) {
+        App(Keys keys, Map<String, Object> overrides, AiAdmissionOriginStore originStore) {
+            var properties = keys.properties();
             String prefix = "nori.ai.integration.";
             var inputs = new java.util.LinkedHashMap<String, Object>();
             inputs.put("server.address", "127.0.0.1"); inputs.put("server.port", "0");
@@ -267,7 +281,7 @@ final class PhaseTwoFixtures {
             inputs.put(prefix + "service-token-file", properties.serviceTokenFile().toString());
             inputs.put(prefix + "actor-private-jwk-file", properties.actorPrivateJwkFile().toString());
             inputs.put(prefix + "delegation-key-file", properties.delegationKeyFile().toString());
-            for (int index = 0; index < properties.permissionCodes().size(); index++) inputs.put(prefix + "permission-codes[" + index + "]", properties.permissionCodes().get(index));
+            inputs.put("fixture.permission-codes", String.join(",", keys.catalog().permissionCodes()));
             inputs.put(prefix + "review-permission", "AI_REVIEW");
             inputs.putAll(AiResourceBudgetTest.settings(properties));
             inputs.putAll(overrides);

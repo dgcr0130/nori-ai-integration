@@ -46,12 +46,12 @@ public final class AiGatewayRelay implements AutoCloseable {
     private final JsonMapper json = JsonMapper.builder().build();
     private final ScheduledThreadPoolExecutor deadlines;
 
-    public AiGatewayRelay(AiIntegrationProperties properties) { this(properties,new AiRuntimeResources(properties)); }
+    public AiGatewayRelay(AiIntegrationProperties properties) { this(properties,new AiRuntimeResources(properties,java.util.List.of())); }
     public AiGatewayRelay(AiIntegrationProperties properties,AiRuntimeResources resources) {
         this(properties,resources,new ScheduledThreadPoolExecutor(1,Thread.ofPlatform().daemon().name("nori-ai-http-deadline-",0).factory()));
     }
     public AiGatewayRelay(AiIntegrationProperties properties,ScheduledThreadPoolExecutor deadlines) {
-        this(properties,new AiRuntimeResources(properties),deadlines);
+        this(properties,new AiRuntimeResources(properties,java.util.List.of()),deadlines);
     }
     private AiGatewayRelay(AiIntegrationProperties properties,AiRuntimeResources resources,ScheduledThreadPoolExecutor deadlines) {
         this.properties=properties;this.resources=resources;this.deadlines=deadlines;

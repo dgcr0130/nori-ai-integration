@@ -1,6 +1,7 @@
 package com.nori.ai.integration.security;
 
 import com.nori.ai.integration.api.AiRequestIdentity;
+import com.nori.ai.integration.config.AiContractCatalog;
 import com.nori.ai.integration.config.AiIntegrationProperties;
 import java.io.IOException;
 import java.math.BigInteger;
@@ -30,6 +31,7 @@ import tools.jackson.databind.json.JsonMapper;
 
 public final class AiActorSigner {
     private final AiIntegrationProperties properties;
+    private final java.util.List<String> table;
     private final AiDelegationCodec delegations;
     private final Clock clock;
     private final PrivateKey key;
@@ -38,7 +40,8 @@ public final class AiActorSigner {
     private final JsonMapper json = JsonMapper.builder().enable(StreamReadFeature.STRICT_DUPLICATE_DETECTION)
             .enable(DeserializationFeature.FAIL_ON_TRAILING_TOKENS).build();
 
-    public AiActorSigner(AiIntegrationProperties properties, AiDelegationCodec delegations, Clock clock) {
+    public AiActorSigner(AiIntegrationProperties properties, AiContractCatalog catalog, AiDelegationCodec delegations, Clock clock) {
+        this.table = catalog.permissionCodes();
         this.properties = properties;
         this.delegations = delegations;
         this.clock = clock;
@@ -119,7 +122,7 @@ public final class AiActorSigner {
             if (codes == null || !codes.isArray() || codes.size() > 256) throw denied();
             var permissions = new TreeSet<String>();
             for (var code : codes) {
-                if (!code.isString() || !properties.permissionCodes().contains(code.asString())
+                if (!code.isString() || !table.contains(code.asString())
                         || !permissions.add(code.asString())) throw denied();
             }
             if (!AiDelegationCodec.digest(permissions).equals(pdg)) throw denied();

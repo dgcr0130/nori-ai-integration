@@ -4,8 +4,9 @@
 
 로컬 Maven 후보는 `com.nori.ai:ai-integration-spring-boot-starter:1.0.8-phase4.1`입니다. 공통 루트에서 `.\gradlew.bat :backend:ai-integration-spring-boot-starter:publishToMavenLocal`을 실행합니다. 구판 검증은 공식 Maven 패키지의 1.0.6 JAR을 같은 출처 실험에서 사용합니다. 후보로 전환하기 전 각 호스트에 실제 배포한 스타터와 브라우저 자산의 SHA-256 및 판본을 각각 기록합니다.
 
-- `nori.ai.integration.gateway-base-url`에는 브로커 전용 주소를 설정합니다. `service-token-file`은 호스트에서 브로커로 가는 자격입니다. `gateway-token-file`은 브로커에서 호스트의 `/internal/ai/v1/query`와 `/internal/ai/v1/access-decisions`로 갈 때 사용하는 별도 자격입니다. 브로커에는 호스트의 위임 HMAC 키나 actor 개인 키를 공급하지 않습니다.
-- `nori.ai.host.registration-revision`은 브로커 등록 파일의 `revision`과 일치시킵니다. 브로커 등록의 도구 계약에는 입력·출력 필드 및 타입과 필수 권한 전체를 적습니다. 호스트의 `AiAccessDecisionProvider` 구현은 배포한 도구의 판본을 반환하고 업무 정본으로 판정합니다. 현재 판정을 확인할 수 없는 범위는 닫힙니다.
+- `nori.ai.integration.gateway-base-url`에는 브로커 전용 주소를 설정합니다. `service-token-file`은 호스트에서 브로커로 가는 자격입니다. `gateway-token-file`은 브로커에서 호스트의 `/internal/ai/v1/query`, `/internal/ai/v1/access-decisions`, `GET /internal/ai/v1/contract`로 갈 때 사용하는 별도 자격입니다. 브로커에는 호스트의 위임 HMAC 키나 actor 개인 키를 공급하지 않습니다.
+- 계약 정본은 호스트 스타터입니다. `GET /internal/ai/v1/contract`는 등록한 도구·문서 구획 계약, 검토 권한, 계약 지문(`contractDigest`)을 정규 JSON으로 `Cache-Control: no-store`와 함께 돌려줍니다. 브로커 등록에는 도구 목록 대신 이 응답의 `contractDigest`를 적습니다. 계약을 바꾸면 같은 변경 창에서 브로커 등록의 `contractDigest`를 갱신합니다.
+- 판정 프로토콜은 v2입니다. 요청의 범위마다 사전 판정(계약에 없거나 지문이 다르면 UNKNOWN, 위임 권한 밖이면 DENY)을 하고 통과한 범위만 `AiAccessDecisionProvider.decide`에 넘깁니다. 제공자는 범위마다 ALLOW·DENY를 담은 `Decision(verdicts, policyRevision, decisionId)`를 반환하며, 예외·형식 위반·응답 기한 경과는 모든 범위 UNKNOWN으로 닫힙니다. 송신 목적은 사전 판정이 모두 통과해야 제공자를 부르고, 송신 승인 소비(`consumeQuery`)는 첫 범위의 `contractDigest`(현재 도구 지문)에 결속합니다. 사유는 서버 로그(`stage=access`)에만 남깁니다.
 - TC는 V10과 같은 PostgreSQL에서 사용자·권한·설비·Flow·공개 범위를 조회합니다. TC 앱 역할에는 이 정본과 승인·소비 원장의 `SELECT`, 두 원장에 `INSERT`, `public.tc_ai_lock_policy()`에 `EXECUTE`를 부여합니다. 공개 범위 쓰기는 설치·권한 관리 역할에 둡니다. 격리 DB의 시험용 승인 범위는 TC DB 어댑터의 `src/test/resources/db/ai-access-fixture.sql`을 사용합니다.
 - 1.0.6의 공개 v1과 protocol1은 Gateway 접수 이력이 없는 격리 브로커 주소에서 각각 확인합니다. 구판에서 현재 보호 자료 판정을 사용하려면 동일 시스템·자격·정본의 별도 access-decisions 주소를 등록합니다. 대조가 끝나기 전 운영 전환을 열지 않습니다. 되돌릴 때는 호스트의 신규 접수를 닫고 처리 중 호출을 대사한 뒤 승인한 주소와 호스트 배포판을 복구합니다.
 - 가입된 실제 브로커와 공통 스타터의 왕복은 `NORI_BROKER_TEST_APP_DSN`, `NORI_BROKER_TEST_MIGRATOR_DSN`을 격리 PostgreSQL로 지정한 후 `.\gradlew.bat :backend:ai-integration-spring-boot-starter:test --tests "*AiInternalQueryTest" --tests "*AiPairedCancellationTest" --tests "*AiAccessDecisionTest"`로 실행합니다. `NORI_PAIRED_BROKER_ROOT`로 브로커 체크아웃을 지정할 수 있습니다. `NORI_PAIRED_PYTHON`의 기본값은 브로커 체크아웃의 `.venv` Python입니다.
@@ -14,7 +15,7 @@
 
 격리 헤더 DB에 `psql --set ON_ERROR_STOP=1 --file examples/header-app/src/test/resources/db/retention-fixture.sql`을 적용합니다. `demo.comm.events`와 `demo.dlq.entries`는 독립 권한으로 같은 라인의 통신 이벤트·보존 구간·실패 행을 조회합니다. 기본 헤더 예제의 `demo.record.read`는 고정 호스트 데모를 위한 경로입니다.
 
-`.\gradlew.bat :examples:header-app:bootJar`로 만든 후보를 `java -jar <HeaderCandidateJar> --server.port=<HeaderBackendPort> --spring.profiles.active=retention`으로 실행합니다. `SPRING_DATASOURCE_URL`, `SPRING_DATASOURCE_USERNAME`, `SPRING_DATASOURCE_PASSWORD`, `EXAMPLE_HOST_REGISTRATION_REVISION`, `EXAMPLE_GATEWAY_URL`, 예제 서명 자격 파일과 `EXAMPLE_LOGIN_TOKEN`을 환경으로 공급합니다. `EXAMPLE_BACKEND_URL`과 `EXAMPLE_FRONT_PORT`를 설정하고 같은 시험 로그인 토큰으로 `node examples/header-app/proxy.mjs`를 실행합니다.
+`.\gradlew.bat :examples:header-app:bootJar`로 만든 후보를 `java -jar <HeaderCandidateJar> --server.port=<HeaderBackendPort> --spring.profiles.active=retention`으로 실행합니다. `SPRING_DATASOURCE_URL`, `SPRING_DATASOURCE_USERNAME`, `SPRING_DATASOURCE_PASSWORD`, `EXAMPLE_GATEWAY_URL`, 예제 서명 자격 파일과 `EXAMPLE_LOGIN_TOKEN`을 환경으로 공급합니다. `EXAMPLE_BACKEND_URL`과 `EXAMPLE_FRONT_PORT`를 설정하고 같은 시험 로그인 토큰으로 `node examples/header-app/proxy.mjs`를 실행합니다.
 
 실제 브라우저 시험은 `NORI_HEADER_TEST_URL`에 앞단 주소, `NORI_BROKER_TEST_URL`에 브로커 주소를 지정한 뒤 `front`에서 `npx playwright test tests/e2e/header-broker.spec.ts`를 실행합니다. 브로커의 `test_header_postgres_proxy_browser_and_current_permissions`는 `NORI_HEADER_TEST_JAR`과 `NORI_HEADER_TEST_DSN`을 주입하면 같은 JAR·앞단·브라우저를 띄워 실제 업무 결과와 권한 철회도 대조합니다.
 
@@ -46,11 +47,11 @@ GitLab Maven 프로젝트 번호는 **51**입니다. 기존 Nori 공통 settings
 | gateway-base-url | 활성 시 필수. http·https 절대 주소. path(끝 `/` 포함)·사용자 정보·query·fragment 금지. 실제 주소는 설치 입력 |
 | service-token-file | 활성 시 필수. 앞뒤 공백·개행은 `String.strip()`으로 제거. 이후 빈 값·내부 공백(`\s`) 금지 |
 | actor-private-jwk-file | 활성 시 필수. kid가 있는 ES256·P-256 개인 JWK 한 개. 공개·개인키 대응 필수 |
-| gateway-token-file | tools가 있으면 필수. tools=[]이면 생략 가능하며 생략 시 내부 요청은 401 SERVICE_AUTH_INVALID·DENIED. 토큰 파일 형식은 service-token-file과 같음 |
+| gateway-token-file | `AiToolRegistration` Bean이 있으면 필수. 처리기가 없으면 생략 가능하며 생략 시 내부 요청은 401 SERVICE_AUTH_INVALID·DENIED. 토큰 파일 형식은 service-token-file과 같음 |
 | delegation-key-file | 활성 시 필수. 정규 Base64url 무패딩으로 인코딩한 32바이트 키 |
-| permission-codes | 활성 시 필수. 중복 없는 1~256개, 각 `[A-Z0-9_]{1,64}` |
-| review-permission | 활성 시 필수. permission-codes에 포함하고 Gateway reviewPermission과 같음 |
-| tools | 기본 `[]`. 항목은 `id`·`required-permissions`만 허용. id는 `[A-Za-z0-9_.-]{1,128}`, 유일해야 함. required-permissions는 중복 없이 permission-codes에 포함된 코드 배열(빈 배열 허용) |
+| review-permission | 활성 시 필수. `[A-Z0-9_]{1,64}`. 계약의 reviewPermission으로 브로커에 제공 |
+
+권한 표와 도구 목록은 속성이 아니라 계약 등록에서 계산합니다. `AiToolRegistration.of(toolId, new AiToolContract(inputSchema, outputSchema, requiredPermissions), handler)`가 업무 도구를, `AiDocumentScopeRegistration`(`document.`으로 시작, 필수 권한 1개 이상)이 문서 구획을 등록합니다. 위임 권한 표는 모든 계약의 필수 권한 ∪ review-permission을 정렬한 목록이며 256개를 넘으면 기동에 실패합니다. 필수 권한이 없는 계약은 `self.v1` 입력에만 허용합니다. 예전 `permission-codes`·`tools[*]`·`nori.ai.host.registration-revision` 키는 지원하지 않으며 앞의 둘이 남아 있으면 알 수 없는 키로 기동에 실패합니다.
 | sse | 정본 파생 `maxConnections`·`bufferBytesPerConnection`·`lifetime`. 양의 값이며 일반 API 풀과 분리 |
 | rpc | 정본 파생 `maxConnections`·`bufferBytesPerConnection`. 별도 대기열 없이 수용 정원을 초과하면 기존 503 |
 | tool | 정본 파생 `maxConcurrent`·`maxQueued`·`queueWaitLimit`·`requestBytesPerConnection`·`responseBytesPerExecution`. 실행은 양수, 대기는 0 이상이며 원래 기한을 늘리지 않음 |
@@ -71,7 +72,7 @@ SSE는 읽기와 인증 재확인 작업이 실제 끝나고 출력 연결이 �
 | gateway-token-file | Gateway가 backend를 부를 때 쓰는 gatewayTokenFile과 같은 Bearer 토큰 |
 | delegation-key-file | Gateway는 키를 받지 않음. jar 인스턴스끼리 공유하며 Gateway는 dlg를 불투명 위임으로 전달 |
 
-활성 servlet 앱에는 공통 jar **밖의 업무용 SecurityFilterChain Bean**이 있어야 합니다. 없으면 Boot 기본 체인을 대체해 업무 경로를 열지 않도록 기동에 실패합니다. 공통 체인은 `/api/ai/**`와 `/internal/ai/v1/query`만 담당합니다. 업무 인증·CSRF·URL 권한표는 시스템이 유지합니다.
+활성 servlet 앱에는 공통 jar **밖의 업무용 SecurityFilterChain Bean**이 있어야 합니다. 없으면 Boot 기본 체인을 대체해 업무 경로를 열지 않도록 기동에 실패합니다. 공통 체인은 `/api/ai/**`, `POST /internal/ai/v1/query`·`POST /internal/ai/v1/access-decisions`, `GET /internal/ai/v1/contract`만 담당합니다. 업무 인증·CSRF·URL 권한표는 시스템이 유지합니다.
 
 `AiRequestIdentityResolver` Bean은 정확히 하나만 등록합니다. 기존 로그인 자격이 backend에 실제 도달하는지 확인한 뒤 시스템의 정식 검증 경로로 해석합니다. 브라우저가 보낸 사용자·권한은 신뢰하지 않습니다.
 
@@ -86,14 +87,15 @@ AiRequestIdentityResolver aiIdentityResolver(SystemLoginService login) {
 }
 ```
 
-위 `SystemLoginService`는 각 시스템이 구현하는 개념 예시이며 공통 jar API가 아닙니다. 실제 컴파일 가능한 구현은 `examples/*-app/src/main/java/example/`에 있습니다. loggedIn=true의 subject는 `[A-Za-z0-9_-]{1,64}`, permissionCodes는 null이 아닌 현재 권한 집합입니다. 빈 권한도 로그인 성공입니다. 표시 이름·이메일을 임의로 subject로 변환하지 않습니다. loggedIn=false이면 subject=null·빈 권한이어야 합니다. 자격 없음·만료는 미로그인, 인증 저장소 장애는 예외로 전달합니다. jar는 매 요청 현재 권한과 permission-codes의 교집합을 사용합니다. 반환 계약 위반은 500 AUTH_RESULT_INVALID, 해석 예외는 503 AUTH_UNAVAILABLE, 서명 실패는 500 SIGNING_FAILED이며 Gateway로 보내지 않습니다.
+위 `SystemLoginService`는 각 시스템이 구현하는 개념 예시이며 공통 jar API가 아닙니다. 실제 컴파일 가능한 구현은 `examples/*-app/src/main/java/example/`에 있습니다. loggedIn=true의 subject는 `[A-Za-z0-9_-]{1,64}`, permissionCodes는 null이 아닌 현재 권한 집합입니다. 빈 권한도 로그인 성공입니다. 표시 이름·이메일을 임의로 subject로 변환하지 않습니다. loggedIn=false이면 subject=null·빈 권한이어야 합니다. 자격 없음·만료는 미로그인, 인증 저장소 장애는 예외로 전달합니다. jar는 매 요청 현재 권한과 계약에서 계산한 권한 표의 교집합을 사용합니다. 반환 계약 위반은 500 AUTH_RESULT_INVALID, 해석 예외는 503 AUTH_UNAVAILABLE, 서명 실패는 500 SIGNING_FAILED이며 Gateway로 보내지 않습니다.
 
-도구별 `AiToolRegistration.of(toolId, handler)` Bean을 등록합니다. 설정 tools와 정확히 일대일이어야 합니다. 처리기의 사용자별 데이터 범위 판단은 시스템 담당자가 구현합니다. 도구 설명·inputSchema·outputSchema·timeoutMs는 Gateway가 정본이며 backend 설정에 복제하지 않습니다.
+도구별 `AiToolRegistration.of(toolId, contract, handler)` Bean을 등록합니다. 계약(inputSchema·outputSchema·필수 권한)은 호스트가 정본이며 `GET /internal/ai/v1/contract`로 브로커에 제공합니다. 처리기의 사용자별 데이터 범위 판단은 시스템 담당자가 구현합니다.
 
 ```java
 @Bean
 AiToolRegistration recordRead() {
-    return AiToolRegistration.of("demo.record.read", call -> new AiToolResult(
+    return AiToolRegistration.of("demo.record.read",
+        new AiToolContract("resource:string", "recordId:string", Set.of("DEMO_READ")), call -> new AiToolResult(
         AiToolResult.Status.SUCCESS,
         List.of(new AiToolItem("demo:record:1", "중립 업무 자료", Map.of("recordId", "1"), null)),
         List.of(), List.of(), new AiToolResult.RetentionMeta(List.of(), List.of())));

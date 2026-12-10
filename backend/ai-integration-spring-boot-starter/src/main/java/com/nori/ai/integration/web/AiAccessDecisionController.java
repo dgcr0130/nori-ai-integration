@@ -2,8 +2,10 @@ package com.nori.ai.integration.web;
 
 import com.nori.ai.integration.api.AiAccessDecisionProvider;
 import com.nori.ai.integration.api.AiAccessDecisionProvider.*;
-import com.nori.ai.integration.api.AiToolRegistration;
+import com.nori.ai.integration.api.AiToolContract;
+import com.nori.ai.integration.config.AiContractCatalog;
 import com.nori.ai.integration.config.AiIntegrationProperties;
+import com.nori.ai.integration.observability.AiRequestLog;
 import com.nori.ai.integration.security.AiActorSigner;
 import com.nori.ai.integration.security.AiDelegationCodec;
 import com.nori.ai.integration.security.AiIdentityService.Failure;
@@ -16,40 +18,42 @@ import java.security.MessageDigest;
 import java.time.Clock;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashSet;
-import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
+import java.util.TreeMap;
 import java.util.UUID;
-import java.util.stream.Collectors;
 import tools.jackson.databind.JsonNode;
 
+/** 판정 프로토콜 v2: 범위별 사전 판정 뒤 통과한 범위만 호스트 제공자에게 넘기고 범위별 판정을 돌려준다. */
 public final class AiAccessDecisionController {
     public static final String PATH = "/internal/ai/v1/access-decisions";
+    /** 판정 전용 본문 상한이다. 질의 /query는 64KiB를 유지한다. */
+    public static final int MAX_REQUEST_BYTES = 512 * 1024;
     private static final Set<String> FIELDS = Set.of("version", "systemId", "subject", "jobId", "purpose", "boundaryId",
-            "attempt", "registrationRevision", "expiresAt", "scopes", "inputDigest", "permissionDigest", "delegationId", "actorAssertion");
+            "attempt", "expiresAt", "scopes", "inputDigest", "permissionDigest", "delegationId", "actorAssertion");
     private static final Set<String> SCOPE_FIELDS = Set.of("toolId", "resourceId", "rowId", "fieldId", "contractDigest");
     private final AiIntegrationProperties properties;
     private final AiDelegationCodec delegations;
     private final AiActorSigner actors;
     private final AiAccessDecisionProvider provider;
+    private final AiContractCatalog catalog;
     private final byte[] tokenDigest;
-    private final Set<String> handlers;
-    private final String registrationRevision;
     private final Clock clock;
 
     public AiAccessDecisionController(AiIntegrationProperties properties, AiDelegationCodec delegations,
                                       AiActorSigner actors, AiAccessDecisionProvider provider,
-                                      List<AiToolRegistration> registrations, Clock clock, String registrationRevision) {
+                                      AiContractCatalog catalog, Clock clock) {
         this.properties = properties;
         this.delegations = delegations;
         this.actors = actors;
         this.provider = provider;
-        this.handlers = registrations.stream().map(AiToolRegistration::toolId).collect(Collectors.toUnmodifiableSet());
+        this.catalog = catalog;
         this.clock = clock;
-        this.registrationRevision = registrationRevision;
         try {
             tokenDigest = properties.gatewayTokenFile() == null ? null
                     : AiInternalQueryController.hash(Files.readString(properties.gatewayTokenFile()).strip());
@@ -66,20 +70,21 @@ public final class AiAccessDecisionController {
             return;
         }
         try {
-            byte[] bytes = request.getInputStream().readNBytes(AiInternalQueryController.MAX_REQUEST_BYTES + 1);
-            JsonNode body = AiInternalQueryController.parse(bytes);
+            byte[] bytes = request.getInputStream().readNBytes(MAX_REQUEST_BYTES + 1);
+            JsonNode body = AiInternalQueryController.parse(bytes, MAX_REQUEST_BYTES);
             String type = request.getContentType();
             if (type == null || !type.split(";", 2)[0].strip().equalsIgnoreCase("application/json")
                     || body == null || !body.isObject() || !Set.copyOf(body.propertyNames()).equals(FIELDS)
                     || !AiToolEnvelopeAssembler.validUnicode(body)) throw input();
             Decision decision = lookup(validate(request, body));
-            var bound = new LinkedHashMap<String, Object>();
+            // 브로커 요청이 정규 JSON이므로 파싱한 메아리 노드를 정렬 키로 다시 쓰면 응답도 정규형이다.
+            var bound = new TreeMap<String, Object>();
             body.properties().forEach(entry -> {
                 if (!Set.of("delegationId", "actorAssertion").contains(entry.getKey())) bound.put(entry.getKey(), entry.getValue());
             });
-            bound.put("verdict", decision.verdict().name());
+            bound.put("verdicts", decision.verdicts().stream().map(Enum::name).toList());
             bound.put("policyRevision", decision.policyRevision());
-            bound.put("decisionId", decision.decisionId());
+            bound.put("decisionId", decision.decisionId() == null ? null : decision.decisionId().toString());
             response.getOutputStream().write(AiInternalQueryController.JSON.writeValueAsBytes(bound));
         } catch (Failure failure) {
             error(response, failure.status(), failure.code());
@@ -89,12 +94,11 @@ public final class AiAccessDecisionController {
     }
 
     private Request validate(HttpServletRequest request, JsonNode body) {
-        text(body, "version", "1");
+        text(body, "version", "2");
         String system = text(body, "systemId", "[A-Za-z0-9_-]{1,64}");
         if (!properties.systemId().equals(system)) throw denied();
         String subject = text(body, "subject", "[A-Za-z0-9_-]{1,64}");
         String job = text(body, "jobId", "[A-Za-z0-9_-]{1,128}");
-        String revision = text(body, "registrationRevision", "[A-Za-z0-9_.-]{1,128}");
         String pdg = text(body, "permissionDigest", "[0-9a-f]{64}");
         Purpose purpose = Purpose.valueOf(text(body, "purpose", "[A-Z_]{1,32}"));
         UUID boundary = uuid(text(body, "boundaryId", "[0-9a-f-]{36}"));
@@ -120,40 +124,91 @@ public final class AiAccessDecisionController {
         // 첫 범위가 실제 소비 도구를 결속하며 나머지 근거도 같은 정본 승인에 포함합니다.
         if (purpose == Purpose.QUERY_SEND && (scopes.getFirst().rowId() != null
                 || scopes.getFirst().toolId().startsWith("document."))) throw input();
-        return new Request(system, subject, job, purpose, boundary, attempt.intValue(), revision, expires,
+        return new Request(system, subject, job, purpose, boundary, attempt.intValue(), expires,
                 scopes, digest, pdg, verified.permissions());
     }
 
-    private Decision lookup(Request request) {
-        if (provider == null || !request.registrationRevision().equals(registrationRevision)) return Decision.unknown();
-        if (request.purpose() == Purpose.QUERY_SEND && properties.control().queryProtocolVersion() != 1) return Decision.unknown();
-        try {
-            for (Scope scope : request.scopes()) {
-                Contract contract = provider.contract(scope.toolId());
-                if (contract == null || !contract.digest(scope.toolId()).equals(scope.contractDigest())) return Decision.unknown();
-                if (!scope.toolId().startsWith("document.")) {
-                    var configured = properties.tools().stream().filter(tool -> tool.id().equals(scope.toolId())).findFirst();
-                    if (!handlers.contains(scope.toolId()) || configured.isEmpty()
-                            || !Set.copyOf(configured.get().requiredPermissions()).equals(contract.requiredPermissions())) return Decision.unknown();
-                }
-                if (!request.permissions().containsAll(contract.requiredPermissions())) return Decision.unknown();
+    /**
+     * 범위별 사전 판정 뒤 통과한 범위만 제공자에게 넘긴다. 검증된 요청을 받으며 Request.scopes의 requiredPermissions는 무시하고
+     * 카탈로그로 다시 계산한다. 사유는 (사유, toolId)마다 한 번 기록하고 subject·자원·행·필드는 기록하지 않는다.
+     */
+    public Decision lookup(Request request) {
+        var reasons = new String[request.scopes().size()];
+        Decision decision = evaluate(request, reasons);
+        var log = new AiRequestLog(properties);
+        var logged = new HashSet<List<String>>();
+        for (int index = 0; index < reasons.length; index++) {
+            String tool = request.scopes().get(index).toolId();
+            if (reasons[index] != null && logged.add(List.of(reasons[index], tool))) {
+                log.internal("access", 200, reasons[index], request.jobId(), tool);
             }
-            Decision decision = provider.decide(request);
-            return decision != null && decision.verdict() != null && decision.policyRevision() > 0
-                    && decision.decisionId() != null && clock.instant().isBefore(request.expiresAt())
-                    ? decision : Decision.unknown();
-        } catch (RuntimeException unavailable) {
-            return Decision.unknown();
         }
+        return decision;
+    }
+
+    private Decision evaluate(Request request, String[] reasons) {
+        if (provider == null) return unknown(reasons, "NO_PROVIDER");
+        if (request.purpose() == Purpose.QUERY_SEND && properties.control().queryProtocolVersion() != 1) return unknown(reasons, "QUERY_PROTOCOL");
+        var verdicts = new Verdict[reasons.length];
+        var passed = new ArrayList<Scope>();
+        var positions = new ArrayList<Integer>();
+        for (int index = 0; index < reasons.length; index++) {
+            Scope scope = request.scopes().get(index);
+            AiToolContract contract = catalog.contract(scope.toolId());
+            if (contract == null || !contract.digest(scope.toolId()).equals(scope.contractDigest())) {
+                verdicts[index] = Verdict.UNKNOWN;
+                reasons[index] = "CONTRACT_STALE";
+                continue;
+            }
+            var required = new HashSet<>(contract.requiredPermissions());
+            if (request.purpose() == Purpose.REVIEW_READ) required.add(catalog.reviewPermission());
+            // 위임 권한 지문이 비트맵과 결속되므로 정상 브로커에서는 일어나지 않는 방어 검사다.
+            if (!request.permissions().containsAll(required)) {
+                verdicts[index] = Verdict.DENY;
+                reasons[index] = "PERMISSION_CEILING";
+                continue;
+            }
+            passed.add(new Scope(scope.toolId(), scope.resourceId(), scope.rowId(), scope.fieldId(), scope.contractDigest(), required));
+            positions.add(index);
+        }
+        if (passed.isEmpty() || request.purpose().sends() && passed.size() != reasons.length) {
+            for (int index = 0; index < verdicts.length; index++) if (verdicts[index] == null) verdicts[index] = Verdict.UNKNOWN;
+            return new Decision(List.of(verdicts), 0, null);
+        }
+        final Decision provided;
+        try {
+            provided = provider.decide(new Request(request.systemId(), request.subject(), request.jobId(), request.purpose(),
+                    request.boundaryId(), request.attempt(), request.expiresAt(), passed, request.inputDigest(),
+                    request.permissionDigest(), request.permissions()));
+        } catch (RuntimeException unavailable) {
+            return unknown(reasons, "PROVIDER_FAILED");
+        }
+        if (provided == null || provided.verdicts() == null || provided.verdicts().size() != passed.size()
+                || provided.verdicts().stream().anyMatch(Objects::isNull) || provided.policyRevision() <= 0
+                || provided.decisionId() == null) return unknown(reasons, "PROVIDER_INVALID");
+        for (int index = 0; index < positions.size(); index++) {
+            int position = positions.get(index);
+            verdicts[position] = provided.verdicts().get(index);
+            if (verdicts[position] == Verdict.UNKNOWN) reasons[position] = "PROVIDER_UNKNOWN";
+        }
+        if (!clock.instant().isBefore(request.expiresAt())) return unknown(reasons, "DEADLINE");
+        return new Decision(List.of(verdicts), provided.policyRevision(), provided.decisionId());
+    }
+
+    private static Decision unknown(String[] reasons, String reason) {
+        Arrays.fill(reasons, reason);
+        return new Decision(Collections.nCopies(reasons.length, Verdict.UNKNOWN), 0, null);
     }
 
     void consumeQuery(String approval, String system, String job, String subject, String pdg, String tool, byte[] input,
                       Map<String, Object> arguments, List<com.nori.ai.integration.api.AiToolCall.Target> targets, Instant expiresAt) {
         if (provider == null) return;
-        if (approval == null || registrationRevision == null || registrationRevision.isBlank()) throw denied();
+        if (approval == null) throw denied();
+        AiToolContract contract = catalog.contract(tool);
+        if (contract == null) throw denied();
         try {
-            if (provider.contract(tool) == null || !provider.consumeQuery(
-                    new QueryUse(uuid(approval), system, job, subject, pdg, tool, AiAccessDecisionProvider.digestOf(input), registrationRevision, arguments, targets, expiresAt))) throw denied();
+            if (!provider.consumeQuery(new QueryUse(uuid(approval), system, job, subject, pdg, tool,
+                    AiAccessDecisionProvider.digestOf(input), contract.digest(tool), arguments, targets, expiresAt))) throw denied();
         } catch (IllegalArgumentException invalid) {
             throw denied();
         }
@@ -169,7 +224,7 @@ public final class AiAccessDecisionController {
             String field = scope.get("fieldId").isNull() ? null : text(scope, "fieldId", "[A-Za-z0-9_.-]{1,128}");
             if (row == null && field != null) throw input();
             var value = new Scope(text(scope, "toolId", "[A-Za-z0-9_.-]{1,128}"),
-                    text(scope, "resourceId", "[^\\p{Cc}]{1,256}"), row, field, text(scope, "contractDigest", "[0-9a-f]{64}"));
+                    text(scope, "resourceId", "[^\\p{Cc}]{1,256}"), row, field, text(scope, "contractDigest", "[0-9a-f]{64}"), Set.of());
             if (!unique.add(value)) throw input();
             scopes.add(value);
         }

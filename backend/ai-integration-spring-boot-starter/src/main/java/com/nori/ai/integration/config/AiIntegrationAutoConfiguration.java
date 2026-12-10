@@ -1,14 +1,13 @@
 package com.nori.ai.integration.config;
 
+import com.nori.ai.integration.api.AiDocumentScopeRegistration;
 import com.nori.ai.integration.api.AiRequestIdentityResolver;
 import com.nori.ai.integration.api.AiToolRegistration;
 import com.nori.ai.integration.security.AiSecurityConfiguration;
 import java.io.IOException;
 import java.io.InputStream;
-import java.util.HashSet;
-import java.util.List;
 import java.util.Properties;
-import java.util.Set;
+import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.beans.factory.SmartInitializingSingleton;
 import org.springframework.beans.factory.config.ConfigurableListableBeanFactory;
 import org.springframework.boot.autoconfigure.AutoConfiguration;
@@ -52,6 +51,14 @@ public class AiIntegrationAutoConfiguration {
         return properties;
     }
 
+    /** 처리기 ID 중복·문서 구획 ID 중복·교차 중복과 권한 코드 256개 상한은 카탈로그 생성에서 기동 실패로 드러난다. */
+    @Bean
+    AiContractCatalog aiContractCatalog(AiIntegrationProperties properties, ObjectProvider<AiToolRegistration> tools,
+            ObjectProvider<AiDocumentScopeRegistration> documents) {
+        return new AiContractCatalog(properties.systemId(), properties.reviewPermission(),
+                tools.orderedStream().toList(), documents.orderedStream().toList());
+    }
+
     @Bean
     SmartInitializingSingleton aiIntegrationRegistrationValidator(
             AiIntegrationProperties properties, ConfigurableListableBeanFactory beanFactory) {
@@ -59,19 +66,7 @@ public class AiIntegrationAutoConfiguration {
             if (beanFactory.getBeanNamesForType(AiRequestIdentityResolver.class).length != 1) {
                 throw new IllegalStateException("활성 AI 연동에는 인증 resolver Bean이 정확히 하나 필요합니다.");
             }
-            List<AiToolRegistration> registrations = beanFactory.getBeansOfType(AiToolRegistration.class)
-                    .values().stream().toList();
-            Set<String> registeredIds = new HashSet<>();
-            for (AiToolRegistration registration : registrations) {
-                if (!registeredIds.add(registration.toolId())) {
-                    throw new IllegalStateException("AI 도구 처리기 ID가 중복되었습니다.");
-                }
-            }
-            Set<String> configuredIds = new HashSet<>();
-            properties.tools().forEach(tool -> configuredIds.add(tool.id()));
-            if (!registeredIds.equals(configuredIds)) {
-                throw new IllegalStateException("AI 설정 도구와 처리기 등록은 일대일이어야 합니다.");
-            }
+            if (beanFactory.getBeanNamesForType(AiToolRegistration.class).length > 0) properties.requireGatewayToken();
         };
     }
 

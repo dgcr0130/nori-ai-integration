@@ -1,6 +1,5 @@
 package com.nori.ai.integration.api;
 
-import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.time.Instant;
@@ -21,19 +20,14 @@ public interface AiAccessDecisionProvider {
 
     enum Verdict { ALLOW, DENY, UNKNOWN }
 
-    record Contract(String inputSchema, String outputSchema, Set<String> requiredPermissions) {
-        public Contract { requiredPermissions = Set.copyOf(requiredPermissions); }
-
-        public String digest(String toolId) {
-            return digestOf(String.join("\n", toolId, inputSchema, outputSchema,
-                    String.join(",", requiredPermissions.stream().sorted().toList())).getBytes(StandardCharsets.UTF_8));
-        }
+    /** requiredPermissions는 스타터가 카탈로그 계약(검토 열람이면 검토 권한 포함)으로 채운다. */
+    record Scope(String toolId, String resourceId, String rowId, String fieldId, String contractDigest,
+                 Set<String> requiredPermissions) {
+        public Scope { requiredPermissions = Set.copyOf(requiredPermissions); }
     }
 
-    record Scope(String toolId, String resourceId, String rowId, String fieldId, String contractDigest) {}
-
     record Request(String systemId, String subject, String jobId, Purpose purpose, UUID boundaryId,
-                   int attempt, String registrationRevision, Instant expiresAt, List<Scope> scopes,
+                   int attempt, Instant expiresAt, List<Scope> scopes,
                    String inputDigest, String permissionDigest, Set<String> permissions) {
         public Request {
             scopes = List.copyOf(scopes);
@@ -41,15 +35,14 @@ public interface AiAccessDecisionProvider {
         }
     }
 
-    record Decision(Verdict verdict, long policyRevision, UUID decisionId) {
-        public static Decision unknown() { return new Decision(Verdict.UNKNOWN, 0, null); }
-    }
+    /** verdicts[i]는 Request.scopes[i]의 판정이다. */
+    record Decision(List<Verdict> verdicts, long policyRevision, UUID decisionId) {}
 
     record QueryUse(UUID decisionId, String systemId, String jobId, String subject, String permissionDigest,
-                    String toolId, String inputDigest, String registrationRevision, Map<String, Object> arguments, List<AiToolCall.Target> targets,
-                    Instant expiresAt) {}
+                    String toolId, String inputDigest, String contractDigest, Map<String, Object> arguments,
+                    List<AiToolCall.Target> targets, Instant expiresAt) {}
 
-    Contract contract(String toolId);
+    /** verdicts.size() == request.scopes().size(), policyRevision > 0, decisionId != null을 반환한다. */
     Decision decide(Request request);
     boolean consumeQuery(QueryUse use);
 

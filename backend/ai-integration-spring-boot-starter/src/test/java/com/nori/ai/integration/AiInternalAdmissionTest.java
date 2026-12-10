@@ -19,10 +19,10 @@ class AiInternalAdmissionTest {
         try(var f=new AiInternalQueryTest.Fixture(directory)){
             var p=AiResourceBudgetTest.budget(f.properties,20,20,1,0);
             for(String condition:List.of("not-ready","full","unsupported")){
-                var resources=new AiRuntimeResources(p);if(!condition.equals("not-ready"))resources.verifyDatabaseNotUsed();
+                var resources=new AiRuntimeResources(p,f.registrations);if(!condition.equals("not-ready"))resources.verifyDatabaseNotUsed();
                 var handlers=new AtomicInteger();
                 try(var dispatcher=new AiToolDispatcher(f.clock,resources);var control=new AiCallControl(p,resources,f.clock);var responses=new AiInternalResponseWriter(resources,f.clock)){
-                    var controller=new AiInternalQueryController(p,f.codec,dispatcher,new AiToolEnvelopeAssembler(),List.of(AiToolRegistration.of("example.read",call->{handlers.incrementAndGet();return AiToolResultBoundaryTest.success();})),f.clock,control,responses);
+                    var controller=new AiInternalQueryController(p,f.codec,dispatcher,new AiToolEnvelopeAssembler(),List.of(AiToolRegistration.of("example.read",AiInternalQueryTest.EXAMPLE_CONTRACT,call->{handlers.incrementAndGet();return AiToolResultBoundaryTest.success();})),f.clock,control,responses);
                     AiInternalResponseWriter.Reservation held=null;
                     if(condition.equals("full")){var occupied=new MockHttpServletRequest();occupied.setAsyncSupported(true);held=responses.reserve(occupied);}
                     try{

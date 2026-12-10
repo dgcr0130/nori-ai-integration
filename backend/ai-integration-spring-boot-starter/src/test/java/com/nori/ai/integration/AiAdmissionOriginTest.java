@@ -151,7 +151,7 @@ class AiAdmissionOriginTest {
     }
 
     private PhaseTwoFixtures.App host(long epoch, String key, AiAdmissionOriginStore ledger) {
-        return new PhaseTwoFixtures.App(keys.properties(),
+        return new PhaseTwoFixtures.App(keys,
                 Map.of(PREFIX + "enabled", true, PREFIX + "epoch", epoch, PREFIX + "signing-key", key), ledger);
     }
 

@@ -33,7 +33,6 @@ CREATE TABLE header_ai_approval (
     purpose text NOT NULL,
     boundary_id uuid NOT NULL,
     attempt integer NOT NULL,
-    revision text NOT NULL,
     expires_at timestamptz NOT NULL,
     policy_revision bigint NOT NULL,
     permission_digest text NOT NULL,
