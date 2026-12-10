@@ -18,6 +18,8 @@ import tools.jackson.databind.json.JsonMapper;
  * 브로커의 contract_digest·canonical_json과 바이트 단위로 같아야 한다(설계 3.1).
  */
 public final class AiContractCatalog {
+    static final int MAX_TOOL_COUNT = 128;
+    private static final int MAX_JSON_BYTES = 262_144;
     private static final JsonMapper JSON = JsonMapper.builder().build();
     private final String systemId;
     private final String reviewPermission;
@@ -42,6 +44,9 @@ public final class AiContractCatalog {
         for (AiDocumentScopeRegistration document : documents) {
             if (sorted.putIfAbsent(document.toolId(), document.contract()) != null) throw new IllegalStateException("AI 문서 구획 ID가 중복되었습니다.");
         }
+        if (sorted.size() > MAX_TOOL_COUNT) {
+            throw new IllegalStateException("AI 계약 도구와 문서 구획 합계는 1~" + MAX_TOOL_COUNT + "개여야 합니다.");
+        }
         var codes = new TreeSet<String>();
         codes.add(reviewPermission);
         sorted.values().forEach(contract -> codes.addAll(contract.requiredPermissions()));
@@ -55,7 +60,12 @@ public final class AiContractCatalog {
         sorted.forEach((toolId, contract) -> body.append("tool:").append(contract.digest(toolId)).append('\n'));
         this.digest = AiAccessDecisionProvider.digestOf(body.toString().getBytes(StandardCharsets.UTF_8));
         this.json = serialize();
+        if (json.length > MAX_JSON_BYTES) {
+            throw new IllegalStateException("AI 계약 정규 JSON 응답은 " + MAX_JSON_BYTES + "바이트 이하여야 합니다.");
+        }
     }
+
+    boolean isEmpty() { return contracts.isEmpty(); }
 
     /** 등록되지 않은 도구·구획이면 null이다. */
     public AiToolContract contract(String toolId) { return contracts.get(toolId); }

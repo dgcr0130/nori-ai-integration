@@ -24,10 +24,13 @@ import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.springframework.beans.factory.SmartInitializingSingleton;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.WebApplicationType;
 import org.springframework.boot.autoconfigure.EnableAutoConfiguration;
+import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.boot.builder.SpringApplicationBuilder;
 import org.springframework.boot.web.server.context.WebServerApplicationContext;
+import org.springframework.context.ConfigurableApplicationContext;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.core.Ordered;
@@ -38,6 +41,9 @@ import tools.jackson.databind.json.JsonMapper;
 
 class AiPairedCancellationTest {
     static final Set<String> PERMISSIONS = Set.of("EQP_READ", "MODEL_READ");
+    private static final String CHANGED_TOOL_FIXTURE = "fixture.changed-tool";
+    private static final String INPUT_SCHEMA = "resource:string";
+    private static final String BASE_OUTPUT_SCHEMA = "value:string";
     @TempDir(cleanup = org.junit.jupiter.api.io.CleanupMode.ON_SUCCESS) Path directory;
 
     @Configuration(proxyBeanMethods = false)
@@ -46,17 +52,27 @@ class AiPairedCancellationTest {
         @Bean SmartInitializingSingleton noDatabase(AiRuntimeResources resources) { return resources::verifyDatabaseNotUsed; }
         @Bean AiRequestIdentityResolver resolver() { return request -> new AiRequestIdentity(false, null, Set.of()); }
         @Bean AiAccessDecisionProvider access() { return new Policy(); }
-        @Bean AiToolRegistration registration(Calls calls) {
-            return AiToolRegistration.of("example.read", new AiToolContract("resource:string", "value:string", PERMISSIONS), call -> {
+        @Bean AiToolRegistration registration(Calls calls, @Value("${" + CHANGED_TOOL_FIXTURE + ":false}") boolean changedTool) {
+            String outputSchema = changedTool ? "value:string,detail:string" : BASE_OUTPUT_SCHEMA;
+            return AiToolRegistration.of("example.read", new AiToolContract(INPUT_SCHEMA, outputSchema, PERMISSIONS), call -> {
                 calls.subjects.add(call.subject());
-                if (call.subject().equals("after")) calls.waitForRelease();
-                return new AiToolResult(AiToolResult.Status.SUCCESS,
-                        List.of(new AiToolItem("row:1", "시험 자료", Map.of("value", "actual-java"), null)),
-                        List.of(), List.of(), new AiToolResult.RetentionMeta(List.of(), List.of()));
+                if (!changedTool && call.subject().equals("after")) calls.waitForRelease();
+                return queryResult(changedTool ? Map.of("value", "actual-java", "detail", "changed") : Map.of("value", "actual-java"));
             });
+        }
+        @Bean @ConditionalOnProperty(name = CHANGED_TOOL_FIXTURE, havingValue = "true")
+        AiToolRegistration independentRegistration() {
+            return AiToolRegistration.of("example.independent", new AiToolContract(INPUT_SCHEMA, BASE_OUTPUT_SCHEMA, PERMISSIONS),
+                    call -> queryResult(Map.of("value", "actual-java-independent")));
         }
         @Bean @Order(Ordered.LOWEST_PRECEDENCE) SecurityFilterChain business(HttpSecurity http) throws Exception {
             return http.authorizeHttpRequests(auth -> auth.anyRequest().denyAll()).build();
+        }
+
+        private static AiToolResult queryResult(Map<String, Object> values) {
+            return new AiToolResult(AiToolResult.Status.SUCCESS,
+                    List.of(new AiToolItem("row:1", "시험 자료", values, null)),
+                    List.of(), List.of(), new AiToolResult.RetentionMeta(List.of(), List.of()));
         }
     }
 
@@ -129,9 +145,11 @@ class AiPairedCancellationTest {
         values.put(prefix + "gateway-token-file", properties.gatewayTokenFile());
         values.put(prefix + "delegation-key-file", properties.delegationKeyFile());
         values.put(prefix + "review-permission", "EQP_READ");
-        try (var context = new SpringApplicationBuilder(Host.class).web(WebApplicationType.SERVLET).properties(values)
-                .initializers(app -> app.getBeanFactory().registerSingleton("fixtureCalls", calls)).run()) {
-            int port = ((WebServerApplicationContext) context).getWebServer().getPort();
+        // V-17은 열린 등록에서 A의 옛 지문만 UNKNOWN, B의 같은 지문은 ALLOW인지 확인한다.
+        var changedValues = new LinkedHashMap<>(values);
+        changedValues.put(CHANGED_TOOL_FIXTURE, true);
+        changedValues.put("logging.level.com.nori.ai.integration.observability.AiRequestLog", "INFO");
+        try (var context = startHost(values, calls); var changedContext = startHost(changedValues, new Calls(directory))) {
             var codec = context.getBean(AiDelegationCodec.class);
             Path delegations = directory.resolve("delegations.json");
             Files.writeString(delegations, JsonMapper.builder().build().writeValueAsString(Map.of(
@@ -142,7 +160,8 @@ class AiPairedCancellationTest {
             var check = new ProcessBuilder(python.toString(), "-m", "pytest", "-q",
                     "tests/integration/test_host_protocol1.py", "-k", selection).directory(broker.toFile())
                     .redirectErrorStream(true).redirectOutput(directory.resolve("paired-output.log").toFile());
-            check.environment().put("NORI_PAIRED_HOST_URL", "http://127.0.0.1:" + port);
+            check.environment().put("NORI_PAIRED_HOST_URL", hostUrl(context));
+            check.environment().put("NORI_PAIRED_CHANGED_HOST_URL", hostUrl(changedContext));
             check.environment().put("NORI_PAIRED_CREDENTIAL", credential.toString());
             check.environment().put("NORI_PAIRED_DELEGATIONS", delegations.toString());
             check.environment().put("NORI_PAIRED_MARKERS", directory.toString());
@@ -175,5 +194,14 @@ class AiPairedCancellationTest {
                 assertThat(calls.subjects).containsExactlyInAnyOrder("after", "healthy");
             } finally { if (process.isAlive()) process.destroy(); }
         }
+    }
+
+    private static ConfigurableApplicationContext startHost(Map<String, Object> settings, Calls calls) {
+        return new SpringApplicationBuilder(Host.class).web(WebApplicationType.SERVLET).properties(settings)
+                .initializers(app -> app.getBeanFactory().registerSingleton("fixtureCalls", calls)).run();
+    }
+
+    private static String hostUrl(ConfigurableApplicationContext context) {
+        return "http://127.0.0.1:" + ((WebServerApplicationContext) context).getWebServer().getPort();
     }
 }

@@ -51,12 +51,17 @@ public class AiIntegrationAutoConfiguration {
         return properties;
     }
 
-    /** 처리기 ID 중복·문서 구획 ID 중복·교차 중복과 권한 코드 256개 상한은 카탈로그 생성에서 기동 실패로 드러난다. */
     @Bean
     AiContractCatalog aiContractCatalog(AiIntegrationProperties properties, ObjectProvider<AiToolRegistration> tools,
             ObjectProvider<AiDocumentScopeRegistration> documents) {
-        return new AiContractCatalog(properties.systemId(), properties.reviewPermission(),
+        var catalog = new AiContractCatalog(properties.systemId(), properties.reviewPermission(),
                 tools.orderedStream().toList(), documents.orderedStream().toList());
+        // 서비스 자격이 없는 연동도 위임 비트맵을 만들 빈 카탈로그가 필요하다.
+        if (properties.gatewayTokenFile() != null && catalog.isEmpty()) {
+            throw new IllegalStateException("nori.ai.integration.gateway-token-file이 설정된 AI 계약의 도구와 문서 구획 합계는 1~"
+                    + AiContractCatalog.MAX_TOOL_COUNT + "개여야 합니다.");
+        }
+        return catalog;
     }
 
     @Bean
