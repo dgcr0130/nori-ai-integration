@@ -13,6 +13,7 @@ import com.nori.ai.integration.config.AiRuntimeResources;
 import com.nori.ai.integration.security.AiDelegationCodec;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -20,6 +21,7 @@ import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
+import javax.xml.parsers.DocumentBuilderFactory;
 import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -37,6 +39,7 @@ import org.springframework.core.Ordered;
 import org.springframework.core.annotation.Order;
 import org.springframework.security.config.annotation.web.builders.HttpSecurity;
 import org.springframework.security.web.SecurityFilterChain;
+import org.w3c.dom.Element;
 import tools.jackson.databind.json.JsonMapper;
 
 class AiPairedCancellationTest {
@@ -44,6 +47,10 @@ class AiPairedCancellationTest {
     private static final String CHANGED_TOOL_FIXTURE = "fixture.changed-tool";
     private static final String INPUT_SCHEMA = "resource:string";
     private static final String BASE_OUTPUT_SCHEMA = "value:string";
+    private static final List<String> JAVA_PROTOCOL_NODES = List.of(
+            "test_java_protocol1_against_broker",
+            "test_java_protocol1_changed_tool_closes_only_dependent_scope");
+    private static final String LEGACY_PROTOCOL_NODE = "test_legacy_protocol1_is_closed_without_contract_endpoint";
     @TempDir(cleanup = org.junit.jupiter.api.io.CleanupMode.ON_SUCCESS) Path directory;
 
     @Configuration(proxyBeanMethods = false)
@@ -157,9 +164,14 @@ class AiPairedCancellationTest {
                     "healthy", codec.issue("healthy", PERMISSIONS))));
             String legacyPath = System.getenv("NORI_LEGACY_STARTER_JAR");
             String selection = legacyPath == null ? "java_protocol1" : "java_protocol1 or legacy_protocol1";
+            // 성공 후 정리되는 키·토큰 임시 디렉터리와 별도로, 실행별 증거를 남긴다.
+            Path evidenceRoot = Files.createDirectories(Path.of("build", "paired-evidence").toAbsolutePath());
+            Path evidence = Files.createTempDirectory(evidenceRoot, legacyPath == null ? "java-" : "legacy-");
+            Path output = evidence.resolve("paired-output.log");
+            Path junitXml = evidence.resolve("paired-junit.xml");
             var check = new ProcessBuilder(python.toString(), "-m", "pytest", "-q",
-                    "tests/integration/test_host_protocol1.py", "-k", selection).directory(broker.toFile())
-                    .redirectErrorStream(true).redirectOutput(directory.resolve("paired-output.log").toFile());
+                    "tests/integration/test_host_protocol1.py", "-k", selection, "--junitxml", junitXml.toString())
+                    .directory(broker.toFile()).redirectErrorStream(true).redirectOutput(output.toFile());
             check.environment().put("NORI_PAIRED_HOST_URL", hostUrl(context));
             check.environment().put("NORI_PAIRED_CHANGED_HOST_URL", hostUrl(changedContext));
             check.environment().put("NORI_PAIRED_CREDENTIAL", credential.toString());
@@ -169,7 +181,7 @@ class AiPairedCancellationTest {
                 Path official = Path.of(legacyPath);
                 assertThat(AiAccessDecisionProvider.digestOf(Files.readAllBytes(official)))
                         .isEqualTo("5a4188fc8c2c9c8645a8f04d2113535566593f7e608f88721fbd535f99a4f4b0");
-                var launch = new java.util.ArrayList<String>();
+                var launch = new ArrayList<String>();
                 launch.add(official.toString());
                 for (String entry : System.getProperty("ai.integration.test.classpath")
                         .split(java.util.regex.Pattern.quote(java.io.File.pathSeparator))) {
@@ -189,11 +201,34 @@ class AiPairedCancellationTest {
             check.command().add("--tb=short");
             var process = check.start();
             try {
-                assertThat(process.waitFor(legacyPath == null ? 55 : 100, TimeUnit.SECONDS)).isTrue();
-                assertThat(process.exitValue()).as("브로커 pytest 결과 %s", directory.resolve("paired-output.log")).isZero();
+                assertThat(process.waitFor(legacyPath == null ? 55 : 100, TimeUnit.SECONDS))
+                        .as("브로커 pytest 종료 %s", output).isTrue();
+                assertThat(process.exitValue()).as("브로커 pytest 결과 %s", output).isZero();
+                var expectedNodes = new ArrayList<>(JAVA_PROTOCOL_NODES);
+                if (legacyPath != null) expectedNodes.add(LEGACY_PROTOCOL_NODE);
+                assertPassedNodes(junitXml, expectedNodes);
                 assertThat(calls.subjects).containsExactlyInAnyOrder("after", "healthy");
             } finally { if (process.isAlive()) process.destroy(); }
         }
+    }
+
+    private static void assertPassedNodes(Path junitXml, List<String> expectedNodes) throws Exception {
+        assertThat(junitXml).isRegularFile();
+        var factory = DocumentBuilderFactory.newDefaultInstance();
+        factory.setFeature("http://apache.org/xml/features/disallow-doctype-decl", true);
+        var cases = factory.newDocumentBuilder().parse(junitXml.toFile()).getElementsByTagName("testcase");
+        var actualNodes = new ArrayList<String>();
+        for (int i = 0; i < cases.getLength(); i++) {
+            var testCase = (Element) cases.item(i);
+            String name = testCase.getAttribute("name");
+            actualNodes.add(name);
+            for (String nonPassing : List.of("skipped", "failure", "error")) {
+                assertThat(testCase.getElementsByTagName(nonPassing).getLength())
+                        .as("브로커 pytest 노드 %s의 %s (%s)", name, nonPassing, junitXml).isZero();
+            }
+        }
+        assertThat(actualNodes).as("브로커 pytest 실행 노드 %s", junitXml)
+                .containsExactlyInAnyOrderElementsOf(expectedNodes);
     }
 
     private static ConfigurableApplicationContext startHost(Map<String, Object> settings, Calls calls) {
